@@ -112,8 +112,35 @@ begin
 end;
 
 function QuoteArgument(const AValue: string): string;
+var
+  Backslashes: Integer;
 begin
-  Result := '"' + StringReplace(AValue, '"', '\"', [rfReplaceAll]) + '"';
+  // MSVCRT argument parsing rules: the value is always quoted, a run of
+  // backslashes is doubled only when it precedes an embedded quote or the
+  // closing quote, and embedded quotes are escaped with one backslash.
+  Result := '"';
+  Backslashes := 0;
+  for var Index := 1 to Length(AValue) do
+  begin
+    case AValue[Index] of
+      '\':
+        begin
+          Inc(Backslashes);
+          Result := Result + '\';
+        end;
+      '"':
+        begin
+          Result := Result + StringOfChar('\', Backslashes) + '\"';
+          Backslashes := 0;
+        end;
+    else
+      begin
+        Result := Result + AValue[Index];
+        Backslashes := 0;
+      end;
+    end;
+  end;
+  Result := Result + StringOfChar('\', Backslashes) + '"';
 end;
 
 function WaitForLaunchedProcess(const AProcessHandle: THandle;
