@@ -239,6 +239,34 @@ begin
       [AName]);
 end;
 
+procedure ValidateStripPrefix(const AAppId, AValue: string);
+var
+  Part: string;
+begin
+  if AValue = '' then
+    Exit;
+  // The prefix names a directory INSIDE the extracted archive. A rooted or
+  // ambiguous value would make StripArchivePrefix walk outside the install
+  // folder, so unsafe metadata is rejected at parse time (fail closed).
+  if (Length(AValue) >= 2) and (AValue[2] = ':') then
+    raise EPortappixCatalogError.CreateFmt(
+      'Catalog app "%s" has a rooted stripPrefix "%s": drive-letter prefixes are not allowed.',
+      [AAppId, AValue]);
+  if (AValue[1] = '\') or (AValue[1] = '/') then
+    raise EPortappixCatalogError.CreateFmt(
+      'Catalog app "%s" has a rooted stripPrefix "%s": absolute prefixes are not allowed.',
+      [AAppId, AValue]);
+  if AValue.IndexOf(':') >= 0 then
+    raise EPortappixCatalogError.CreateFmt(
+      'Catalog app "%s" has an unsafe stripPrefix "%s": the prefix must not contain ":".',
+      [AAppId, AValue]);
+  for Part in AValue.Split(['\', '/']) do
+    if (Part = '') or (Part = '.') or (Part = '..') then
+      raise EPortappixCatalogError.CreateFmt(
+        'Catalog app "%s" has an unsafe stripPrefix "%s": the prefix must be a plain relative path.',
+        [AAppId, AValue]);
+end;
+
 function TPortappixCatalog.ReadSize(const AObject: TJSONObject): Int64;
 var
   Value: TJSONValue;
@@ -329,6 +357,7 @@ begin
               'Catalog app "%s" has kind "recipe" but no recipe path.', [App.Id]);
 
           App.StripPrefix := ReadOptionalString(AppObject, 'stripPrefix').Trim;
+          ValidateStripPrefix(App.Id, App.StripPrefix);
           App.ExePath := ReadOptionalString(AppObject, 'exePath').Trim;
           App.License := ReadOptionalString(AppObject, 'license').Trim;
           App.Redistribution := ReadOptionalString(AppObject, 'redistribution').Trim;

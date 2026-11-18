@@ -23,6 +23,7 @@ interface
 uses
   Winapi.Windows,
   System.SysUtils,
+  System.Classes,
   System.IOUtils,
   Portappix.Common;
 
@@ -40,6 +41,8 @@ const
   MaxReparseDataSize = 16 * 1024;
 
 type
+  EPortappixJunctionError = class(Exception);
+
   // The Microsoft reparse-data layout shared by mount points and symlinks;
   // exposed for callers that feed synthetic buffers to ParseReparseBuffer.
   TReparseDataBuffer = record
@@ -87,6 +90,11 @@ function ParseReparseBuffer(const AData: TBytes; const APath: string;
   var AInspection: TPortappixPathInspection): Boolean;
 function CreateJunction(const AJunctionPath, ATargetPath: string): Boolean;
 function DeleteJunction(const AJunctionPath: string): Boolean;
+/// Recursively deletes ADir without ever following a reparse point: junctions
+/// and symbolic links inside the tree are removed as links, so the delete can
+/// never escape into their targets. Raises EPortappixJunctionError when a
+/// step fails; a missing path is not an error.
+procedure SafeDeleteTree(const ADir: string);
 
 implementation
 
@@ -436,6 +444,85 @@ begin
 
   if Result then
     Result := RemoveDir(AJunctionPath);
+end;
+
+/// Removes one object without following a reparse point. Read-only attributes
+/// are cleared first so an extracted read-only file cannot wedge a cleanup.
+function DeletePathShallow(const APath: string; AAttributes: DWORD): Boolean;
+begin
+  if (AAttributes and FILE_ATTRIBUTE_READONLY) <> 0 then
+    SetFileAttributes(PChar(APath), AAttributes and not FILE_ATTRIBUTE_READONLY);
+  if (AAttributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+    Result := RemoveDirectory(PChar(APath))
+  else
+    Result := DeleteFile(PChar(APath));
+end;
+
+procedure SafeDeleteTree(const ADir: string);
+var
+  Attributes: DWORD;
+  SearchRec: TSearchRec;
+  Children: TStringList;
+  ChildPath: string;
+begin
+  if ADir.Trim = '' then
+    raise EPortappixJunctionError.Create('Refusing to delete an empty path.');
+
+  Attributes := GetFileAttributes(PChar(ADir));
+  if Attributes = INVALID_FILE_ATTRIBUTES then
+    Exit; // already gone: deletion is idempotent
+
+  if (Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+  begin
+    // A junction is removed with FSCTL_DELETE_REPARSE_POINT (the link only,
+    // never its target). Any other reparse point falls back to the primitive
+    // that operates on the link itself, again never on the target.
+    if ((Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and DeleteJunction(ADir) then
+      Exit;
+    if not DeletePathShallow(ADir, Attributes) then
+      raise EPortappixJunctionError.CreateFmt(
+        'Unable to remove the reparse point "%s": %s',
+        [ADir, SysErrorMessage(Integer(GetLastError))]);
+    Exit;
+  end;
+
+  if (Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+  begin
+    if not DeletePathShallow(ADir, Attributes) then
+      raise EPortappixJunctionError.CreateFmt('Unable to delete the file "%s": %s',
+        [ADir, SysErrorMessage(Integer(GetLastError))]);
+    Exit;
+  end;
+
+  // Snapshot the children first: deleting while an enumeration is open is
+  // unreliable on some file systems.
+  Children := TStringList.Create;
+  try
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, SearchRec) = 0 then
+    try
+      repeat
+        if (SearchRec.Name <> '.') and (SearchRec.Name <> '..') then
+          Children.Add(SearchRec.Name);
+      until FindNext(SearchRec) <> 0;
+    finally
+      FindClose(SearchRec);
+    end;
+
+    for var Name in Children do
+    begin
+      ChildPath := TPath.Combine(ADir, Name);
+      SafeDeleteTree(ChildPath);
+    end;
+  finally
+    Children.Free;
+  end;
+
+  Attributes := GetFileAttributes(PChar(ADir));
+  if Attributes = INVALID_FILE_ATTRIBUTES then
+    Exit;
+  if not DeletePathShallow(ADir, Attributes) then
+    raise EPortappixJunctionError.CreateFmt('Unable to delete the directory "%s": %s',
+      [ADir, SysErrorMessage(Integer(GetLastError))]);
 end;
 
 end.

@@ -16,6 +16,7 @@ uses
   System.Generics.Defaults,
   Portappix.Common,
   Portappix.Catalog,
+  Portappix.Junction,
   Portappix.Manifest,
   Portappix.Policy,
   Portappix.Process,
@@ -69,6 +70,13 @@ type
     property MaxZipEntryBytesCap: Int64 read FMaxZipEntryBytes write FMaxZipEntryBytes;
     property MaxZipUncompressedBytesCap: Int64 read FMaxZipUncompressedBytes write FMaxZipUncompressedBytes;
   end;
+
+/// Moves the contents of <ADestDir>\<APrefix> up into ADestDir and removes the
+/// emptied prefix tree. The catalog already validates the prefix; this
+/// function independently re-checks containment so a hand-built TCatalogApp
+/// can never make it walk outside the install folder.
+procedure StripArchivePrefix(const ADestDir, APrefix: string;
+  const ALog: TProc<string> = nil);
 
 const
   MaxZipEntries = 20000;
@@ -543,41 +551,89 @@ begin
       [AIncoming.Id, InstalledDataVersion, AIncoming.DataVersion]);
 end;
 
-procedure StripArchivePrefix(const ADestDir, APrefix: string);
+procedure StripArchivePrefix(const ADestDir, APrefix: string;
+  const ALog: TProc<string>);
 var
-  CleanPrefix, PrefixDir, CurDir, ParentDir: string;
+  CleanPrefix, DestRoot, PrefixDir, CurDir, ParentDir: string;
+
+  procedure Fail(const AMessage: string);
+  begin
+    if Assigned(ALog) then
+      ALog(AMessage);
+    raise EPortappixPackageError.Create(AMessage);
+  end;
+
 begin
-  CleanPrefix := APrefix.Trim.Replace('/', '\').Trim(['\']);
+  // Reject rooted or ambiguous prefixes BEFORE any normalization can hide
+  // them (the old code trimmed leading separators, turning "\x" into "x").
+  CleanPrefix := APrefix.Trim;
   if CleanPrefix = '' then
     Exit;
-  PrefixDir := TPath.Combine(ADestDir, CleanPrefix);
-  if TDirectory.Exists(PrefixDir) then
+  if (Length(CleanPrefix) >= 2) and (CleanPrefix[2] = ':') then
+    Fail(Format('Refusing to strip archive prefix "%s": drive-letter prefixes are not allowed.',
+      [APrefix]));
+  if (CleanPrefix[1] = '\') or (CleanPrefix[1] = '/') then
+    Fail(Format('Refusing to strip archive prefix "%s": absolute prefixes are not allowed.',
+      [APrefix]));
+  if CleanPrefix.IndexOf(':') >= 0 then
+    Fail(Format('Refusing to strip archive prefix "%s": the prefix must not contain ":".',
+      [APrefix]));
+
+  CleanPrefix := CleanPrefix.Replace('/', '\');
+  while (Length(CleanPrefix) > 0) and (CleanPrefix[Length(CleanPrefix)] = '\') do
+    Delete(CleanPrefix, Length(CleanPrefix), 1);
+  if CleanPrefix = '' then
+    Exit;
+  for var Part in CleanPrefix.Split(['\']) do
+    if (Part = '') or (Part = '.') or (Part = '..') then
+      Fail(Format('Refusing to strip archive prefix "%s": the prefix must be a plain relative path.',
+        [APrefix]));
+
+  DestRoot := TrimTrailingPathDelimiter(TPath.GetFullPath(ADestDir));
+  PrefixDir := TrimTrailingPathDelimiter(TPath.GetFullPath(
+    TPath.Combine(DestRoot, CleanPrefix)));
+
+  // Defense in depth: the catalog rejects rooted prefixes and traversal, but
+  // a directly constructed TCatalogApp must not escape the destination either.
+  if SameText(PrefixDir, DestRoot) or not IsPathUnder(PrefixDir, DestRoot) then
+    Fail(Format('Refusing to strip archive prefix "%s": "%s" is not inside "%s".',
+      [APrefix, PrefixDir, DestRoot]));
+
+  if not TDirectory.Exists(PrefixDir) then
+    Exit;
+
+  for var FilePath in TDirectory.GetFiles(PrefixDir) do
   begin
-    for var FilePath in TDirectory.GetFiles(PrefixDir) do
-    begin
-      var Target := TPath.Combine(ADestDir, TPath.GetFileName(FilePath));
-      if TFile.Exists(Target) then
-        TFile.Delete(Target);
-      TFile.Move(FilePath, Target);
+    var Target := TPath.Combine(DestRoot, TPath.GetFileName(FilePath));
+    if TFile.Exists(Target) then
+      TFile.Delete(Target);
+    TFile.Move(FilePath, Target);
+  end;
+  for var SubDir in TDirectory.GetDirectories(PrefixDir) do
+  begin
+    var TargetDir := TPath.Combine(DestRoot, TPath.GetFileName(SubDir));
+    if TDirectory.Exists(TargetDir) then
+      SafeDeleteTree(TargetDir);
+    TDirectory.Move(SubDir, TargetDir);
+  end;
+
+  // Remove the now-empty prefix chain, never ascending past ADestDir. The
+  // loop is containment-driven, not driven by name equality alone.
+  CurDir := PrefixDir;
+  while IsPathUnder(CurDir, DestRoot) and not SameText(CurDir, DestRoot) do
+  begin
+    ParentDir := TPath.GetDirectoryName(CurDir);
+    try
+      if TDirectory.Exists(CurDir) then
+        SafeDeleteTree(CurDir);
+    except
+      on E: Exception do
+        Fail(Format('Unable to remove the stripped prefix directory "%s": %s',
+          [CurDir, E.Message]));
     end;
-    for var SubDir in TDirectory.GetDirectories(PrefixDir) do
-    begin
-      var TargetDir := TPath.Combine(ADestDir, TPath.GetFileName(SubDir));
-      if TDirectory.Exists(TargetDir) then
-        TDirectory.Delete(TargetDir, True);
-      TDirectory.Move(SubDir, TargetDir);
-    end;
-    CurDir := PrefixDir;
-    while (CurDir <> '') and not SameText(CurDir, ADestDir) do
-    begin
-      ParentDir := TPath.GetDirectoryName(CurDir);
-      try
-        if TDirectory.Exists(CurDir) then
-          TDirectory.Delete(CurDir, True);
-      except
-      end;
-      CurDir := ParentDir;
-    end;
+    if (ParentDir = '') or SameText(ParentDir, CurDir) then
+      Break;
+    CurDir := ParentDir;
   end;
 end;
 
