@@ -138,7 +138,18 @@ def safe_extract(archive: Path, destination: Path) -> None:
             total_uncompressed += zf.infolist()[index].file_size
             if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
                 raise SystemExit("ERROR: vendor archive expands beyond the 2 GiB cap")
-        zf.extractall(destination)
+        destination_resolved = destination.resolve()
+        for member in zf.infolist():
+            # Resolve each member and require the result to stay strictly under
+            # the destination. Path.parents membership is separator-safe (a
+            # plain string prefix would accept sibling names like "out-ev").
+            target = (destination / member.filename).resolve()
+            if target == destination_resolved or destination_resolved not in target.parents:
+                raise SystemExit(
+                    f"ERROR: vendor zip entry '{member.filename}' resolves outside "
+                    f"the extraction directory"
+                )
+            zf.extract(member, destination)
 
 
 def write_app_json(recipe: dict[str, Any], destination: Path) -> None:

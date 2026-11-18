@@ -87,7 +87,8 @@ def launcher_forbidden_material(launcher_path: Path) -> list[str]:
 # Security rules (Git metadata, private keys, secret files) come from
 # package_guard.path_findings; the list here covers build/IDE noise and the
 # repository-only documentation/test trees.
-DEV_DIR_COMPONENTS = {"__pycache__", "__history", ".vs", ".commandcode", ".idea"}
+DEV_DIR_COMPONENTS = {"__pycache__", "__history", ".vs", ".commandcode", ".zwork",
+                      ".zcode", ".idea"}
 DEV_FILE_SUFFIXES = (".dproj.local", ".identcache", ".local", ".stat", ".dcu")
 DEV_FILE_BASENAMES = {".ds_store", "thumbs.db"}
 DEV_TOP_LEVEL_DIRS = {"tests", "docs"}
