@@ -257,6 +257,28 @@ begin
   Result := False;
 end;
 
+function NormalizeZipEntryKey(const AFileName: string): string;
+var
+  Part: string;
+begin
+  // Collapse "a\b", "a\.\b" and "a\\b" to one key so a package cannot
+  // smuggle two entries that resolve to the same path. Traversal is rejected
+  // outright, independently of IsZipSlip.
+  Result := '';
+  for Part in AFileName.Split(['\', '/']) do
+  begin
+    if Part = '..' then
+      raise EPortappixPackageError.CreateFmt(
+        'Zip entry "%s" contains path traversal (..); refusing to extract.', [AFileName]);
+    if (Part = '') or (Part = '.') then
+      Continue;
+    if Result <> '' then
+      Result := Result + '\';
+    Result := Result + Part;
+  end;
+  Result := Result.ToLower;
+end;
+
 procedure TPortappixPackageManager.ExtractArchive(const AZipFile, ADestinationDir: string);
 var
   Zip: TZipFile;
@@ -331,10 +353,28 @@ begin
             FileName := StringReplace(Zip.FileNames[Index], '/', '\', [rfReplaceAll]);
             if (FileName = '') or FileName.EndsWith('\') then
             begin
-              if (FileName <> '') and IsZipSlip(ADestinationDir, FileName) then
-                raise EPortappixPackageError.CreateFmt('Unsafe zip entry path: "%s".', [FileName]);
               if FileName <> '' then
+              begin
+                if IsZipSlip(ADestinationDir, FileName) then
+                  raise EPortappixPackageError.CreateFmt('Unsafe zip entry path: "%s".', [FileName]);
+                // Directory entries get the same hardening as files: no ADS
+                // separators, no reserved device names, and duplicate/case/
+                // dot-colliding directory names are rejected.
+                if FileName.IndexOf(':') >= 0 then
+                  raise EPortappixPackageError.CreateFmt(
+                    'Zip entry "%s" contains Alternate Data Stream separator (:); refusing to extract.', [FileName]);
+                for var Component in FileName.Split(['\']) do
+                  if IsReservedDeviceName(Component) then
+                    raise EPortappixPackageError.CreateFmt(
+                      'Zip entry "%s" contains reserved Windows device name; refusing to extract.', [FileName]);
+                SeenKey := NormalizeZipEntryKey(FileName);
+                if (SeenKey <> '') and SeenEntries.ContainsKey(SeenKey) then
+                  raise EPortappixPackageError.CreateFmt(
+                    'Duplicate or case-colliding zip entry: "%s".', [FileName]);
+                if SeenKey <> '' then
+                  SeenEntries.Add(SeenKey, Index);
                 ForceDirectories(TPath.Combine(ADestinationDir, FileName));
+              end;
               Continue;
             end;
 
@@ -347,7 +387,7 @@ begin
                 raise EPortappixPackageError.CreateFmt(
                   'Zip entry "%s" contains reserved Windows device name; refusing to extract.', [FileName]);
 
-            SeenKey := FileName.ToLower;
+            SeenKey := NormalizeZipEntryKey(FileName);
             if SeenEntries.ContainsKey(SeenKey) then
               raise EPortappixPackageError.CreateFmt(
                 'Duplicate or case-colliding zip entry: "%s".', [FileName]);
