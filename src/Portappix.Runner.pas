@@ -146,6 +146,8 @@ implementation
 
 const
   ERROR_ELEVATION_REQUIRED = 740;
+  // GetExitCodeProcess returns this while the process still runs.
+  StillActiveExitCode = 259;
 
 function GetHostEnvironment: TDictionary<string, string>;
 var
@@ -1028,6 +1030,8 @@ var
   LastError: DWORD;
   Job: TPortappixJob;
   Created: Boolean;
+  Assigned: Boolean;
+  WaitError: string;
 begin
   FillChar(StartupInfo, SizeOf(StartupInfo), 0);
   StartupInfo.cb := SizeOf(StartupInfo);
@@ -1063,27 +1067,30 @@ begin
     end;
 
     try
+      // The Assigned flag — not Job.IsValid — decides how we wait: a valid
+      // job object that never received the process is EMPTY and drains
+      // instantly, which would let cleanup run under a live application.
+      Assigned := Job.IsValid and Job.AssignProcess(ProcessInfo.hProcess);
       if not Job.IsValid then
         Log('Job objects are not available; waiting for the main process only.')
-      else if not Job.AssignProcess(ProcessInfo.hProcess) then
-        Log('Unable to assign the process to a job object; waiting for the main process only.');
+      else if not Assigned then
+        Log('Unable to assign the process to a job object; waiting for the main process only.')
+      else
+        Log('Process assigned to a job object; waiting for the process tree.');
 
       if ResumeThread(ProcessInfo.hThread) = Cardinal(-1) then
-        raise EPortappixRunnerError.CreateFmt('Unable to resume "%s": %s',
-          [FExePath, SysErrorMessage(Integer(GetLastError))]);
-
-      if Job.IsValid then
-      begin
-        if not Job.WaitForEmpty(INFINITE) then
-          raise EPortappixRunnerError.CreateFmt(
-            'Unable to wait for the process tree of "%s" to exit.', [FExePath]);
-      end
-      else if WaitForSingleObject(ProcessInfo.hProcess, INFINITE) <> WAIT_OBJECT_0 then
       begin
         LastError := GetLastError;
-        raise EPortappixRunnerError.CreateFmt('Failed while waiting for "%s": %s',
+        // A suspended process that cannot be resumed would linger forever;
+        // terminate it before failing (the finally closes its handles).
+        TerminateProcess(ProcessInfo.hProcess, 1);
+        raise EPortappixRunnerError.CreateFmt('Unable to resume "%s": %s',
           [FExePath, SysErrorMessage(Integer(LastError))]);
       end;
+
+      if not WaitForLaunchedProcess(ProcessInfo.hProcess, Job, Assigned, WaitError) then
+        raise EPortappixRunnerError.CreateFmt(
+          'Unable to wait for "%s" to exit: %s', [FExePath, WaitError]);
 
       if not GetExitCodeProcess(ProcessInfo.hProcess, ProcessExitCode) then
       begin
@@ -1091,6 +1098,13 @@ begin
         raise EPortappixRunnerError.CreateFmt('Unable to read the exit code for "%s": %s',
           [FExePath, SysErrorMessage(Integer(LastError))]);
       end;
+
+      // A successful wait means the process exited; STILL_ACTIVE here would
+      // mean the wait did not cover it, so refuse instead of reporting 259.
+      if ProcessExitCode = StillActiveExitCode then
+        raise EPortappixRunnerError.CreateFmt(
+          'Unable to read the exit code for "%s": the process is still active after the wait.',
+          [FExePath]);
 
       Result := ProcessExitCode;
     finally

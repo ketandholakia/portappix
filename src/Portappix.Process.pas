@@ -40,6 +40,14 @@ function QuoteArgument(const AValue: string): string;
 function RunHiddenProcess(const ACommandLine: string; out AExitCode: Cardinal;
   const ACurrentDirectory: string = ''; const ATimeoutMs: DWORD = 30000): Boolean;
 function IsProcessRunningUnderPath(const ABaseDir: string): Boolean;
+/// Waits for a launched process to finish. When AAssignedToJob is True the
+/// job object is authoritative and the whole process tree is waited for;
+/// otherwise the main process handle is waited on. Returns False (with
+/// AError) when the wait itself fails: an empty job object is never treated
+/// as "the app finished".
+function WaitForLaunchedProcess(const AProcessHandle: THandle;
+  const AJob: TPortappixJob; const AAssignedToJob: Boolean;
+  out AError: string): Boolean;
 
 implementation
 
@@ -108,6 +116,47 @@ begin
   Result := '"' + StringReplace(AValue, '"', '\"', [rfReplaceAll]) + '"';
 end;
 
+function WaitForLaunchedProcess(const AProcessHandle: THandle;
+  const AJob: TPortappixJob; const AAssignedToJob: Boolean;
+  out AError: string): Boolean;
+var
+  WaitResult: DWORD;
+begin
+  AError := '';
+  Result := False;
+  if AProcessHandle = 0 then
+  begin
+    AError := 'no process handle was supplied';
+    Exit;
+  end;
+
+  if AAssignedToJob then
+  begin
+    // The job only covers what was actually assigned. A job object that is
+    // empty drains instantly, so a failed assignment must never take this
+    // branch (that would report the app as finished while it still runs).
+    if (AJob = nil) or not AJob.IsValid then
+    begin
+      AError := 'the process job object is no longer valid';
+      Exit;
+    end;
+    if not AJob.WaitForEmpty(INFINITE) then
+    begin
+      AError := 'the process tree did not drain';
+      Exit;
+    end;
+    Exit(True);
+  end;
+
+  WaitResult := WaitForSingleObject(AProcessHandle, INFINITE);
+  if WaitResult <> WAIT_OBJECT_0 then
+  begin
+    AError := SysErrorMessage(Integer(GetLastError));
+    Exit;
+  end;
+  Result := True;
+end;
+
 function RunHiddenProcess(const ACommandLine: string; out AExitCode: Cardinal;
   const ACurrentDirectory: string; const ATimeoutMs: DWORD): Boolean;
 var
@@ -157,9 +206,23 @@ begin
 end;
 
 constructor TPortappixJob.Create;
+var
+  Info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 begin
   inherited Create;
   FHandle := CreateJobObject(nil, nil);
+  if FHandle = 0 then
+    Exit;
+
+  // Advisory hard limit: when the launcher exits without draining the job,
+  // Windows terminates the remaining members instead of orphaning them. The
+  // wait decision never relies on this limit — the explicit Assigned flag
+  // from AssignProcess governs it — so a failed SetInformationJobObject
+  // degrades to the old no-limit behaviour instead of changing the wait.
+  FillChar(Info, SizeOf(Info), 0);
+  Info.BasicLimitInformation.LimitFlags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  SetInformationJobObject(FHandle, JobObjectExtendedLimitInformation, @Info,
+    SizeOf(Info));
 end;
 
 destructor TPortappixJob.Destroy;
