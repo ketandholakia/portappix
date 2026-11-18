@@ -65,6 +65,9 @@ uses
 const
   ReleaseSchemaVersion = 1;
   OldLauncherRecordSchemaVersion = 2;
+  /// Signed release metadata (releasedAt) older than this is refused: a
+  /// replayed long-expired descriptor must not drive a self-update.
+  ReleaseMaxAgeDays = 90;
   /// Upper sanity bound for the recorded launcher size; anything larger is a
   /// corrupt or forged record, not a launcher.
   MaxRollbackLauncherBytes = Int64(512) * 1024 * 1024;
@@ -146,6 +149,7 @@ type
     FSha256: string;
     FSize: Int64;
     FNotes: string;
+    FReleasedAt: string;
   public
     property Schema: Integer read FSchema write FSchema;
     property Channel: string read FChannel write FChannel;
@@ -154,6 +158,8 @@ type
     property Sha256: string read FSha256 write FSha256;
     property Size: Int64 read FSize write FSize;
     property Notes: string read FNotes write FNotes;
+    /// RFC3339 timestamp from the signed feed; the freshness gate uses it.
+    property ReleasedAt: string read FReleasedAt write FReleasedAt;
   end;
 
 /// Parses releases.json contents. Raises EPortappixUpdateError on any
@@ -683,6 +689,14 @@ begin
       if Result.Size <= 0 then
         raise EPortappixUpdateError.Create(
           'releases.json property "size" must be greater than zero.');
+
+      // Freshness is part of the signed feed: a replayed descriptor from an
+      // old release must not be usable to drive a downgrade or a stale URL.
+      Result.ReleasedAt := RequiredString('releasedAt');
+      var FreshnessError: string;
+      if not IsWithinMaxAge(Result.ReleasedAt, ReleaseMaxAgeDays,
+        'The signed releases.json', FreshnessError) then
+        raise EPortappixUpdateError.Create(FreshnessError);
     finally
       JsonValue.Free;
     end;
@@ -729,7 +743,7 @@ begin
     raise EPortappixUpdateError.CreateFmt('releases.json at "%s" is empty.', [AUrl]);
 
   SignatureBytes := DownloadToBytes(AUrl.Trim + '.sig');
-  if not VerifySignature(Content, SignatureBytes) then
+  if not VerifySignatureForReleases(Content, SignatureBytes) then
     raise EPortappixUpdateError.CreateFmt(
       'Signature verification failed for "%s". The file may have been tampered with.',
       [AUrl]);

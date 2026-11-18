@@ -16,6 +16,7 @@ import json
 import sys
 import tempfile
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -196,7 +197,12 @@ def main(argv: list[str] | None = None) -> int:
               f"({build['size']} bytes, sha256 {build['sha256'][:16]}...)")
 
     apps.sort(key=lambda app: app["id"])
-    catalog = {"apps": apps}
+    catalog = {
+        # Freshness is part of the signed content (R32): the launcher refuses
+        # signed catalogs whose generatedAt is older than 90 days.
+        "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "apps": apps,
+    }
 
     args.out.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"Catalog written: {args.out} ({len(apps)} app(s))")

@@ -486,7 +486,7 @@ def validate_recipe_provenance(apps: list[Any], recipe_schema_path: Path) -> int
 
 def verify_catalog_signature(catalog_path: Path, signature_path: Path, public_key_path: Path) -> bool:
     try:
-        from sign_catalog import load_public_key, verify_bytes
+        from sign_catalog import CATALOG_DOMAIN, load_public_key, verify_bytes
     except ImportError:
         print("ERROR: cryptography package required to verify catalog signature. Run: pip install cryptography")
         return False
@@ -499,12 +499,12 @@ def verify_catalog_signature(catalog_path: Path, signature_path: Path, public_ke
         return False
 
     data = catalog_path.read_bytes()
-    digest_hex = hashlib.sha256(data).hexdigest()
+    digest_hex = hashlib.sha256(CATALOG_DOMAIN + data).hexdigest()
     print(f"Verifying catalog signature ({signature_path.name}, SHA-256: {digest_hex})...")
     try:
         key = load_public_key(public_key_path)
         sig = signature_path.read_bytes()
-        if not verify_bytes(data, sig, key):
+        if not verify_bytes(data, sig, key, CATALOG_DOMAIN):
             print(f"ERROR: Signature verification FAILED for {catalog_path}")
             return False
         print(f"Signature verification: OK ({signature_path})")

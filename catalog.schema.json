@@ -6,6 +6,11 @@
   "additionalProperties": false,
   "required": ["apps"],
   "properties": {
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC3339 generation timestamp; signed catalogs older than 90 days are refused (R23)."
+    },
     "apps": {
       "type": "array",
       "items": { "$ref": "#/$defs/app" }

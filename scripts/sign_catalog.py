@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Create or verify a Portappix catalog signature.
 
-The signature is ECDSA P-256 over the SHA-256 digest of the exact catalog bytes,
-stored as the raw 64-byte r||s value expected by Windows CNG (BCrypt*).
+The signature is ECDSA P-256 over SHA-256(domain || content), stored as the raw
+64-byte r||s value expected by Windows CNG (BCrypt*). The domain tag
+("portappix/catalog/v1\n" or "portappix/releases/v1\n") binds a signature to
+the artifact type so a catalog signature can never be replayed as a release
+feed signature, or vice versa.
 
 Signing safety rules:
 - The private key path must be supplied explicitly (--key); it is never
@@ -33,6 +36,16 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 SIGNATURE_SIZE = 64
+
+# Domain separation (R32): the same key signs catalogs and release feeds, so
+# every signature is bound to the artifact type. The digest is
+# SHA-256(domain || content), with the domain terminated by a newline.
+CATALOG_DOMAIN = b"portappix/catalog/v1\n"
+RELEASES_DOMAIN = b"portappix/releases/v1\n"
+DOMAINS = {
+    "catalog": CATALOG_DOMAIN,
+    "releases": RELEASES_DOMAIN,
+}
 
 DEFAULT_PUBLIC_KEY = Path(__file__).resolve().parent.parent / "keys" / "catalog_public.pem"
 
@@ -71,17 +84,19 @@ def load_public_key(path: Path) -> ec.EllipticCurvePublicKey:
     return key
 
 
-def sign_bytes(data: bytes, key: ec.EllipticCurvePrivateKey) -> bytes:
-    digest = hashlib.sha256(data).digest()
+def sign_bytes(data: bytes, key: ec.EllipticCurvePrivateKey,
+               domain: bytes = CATALOG_DOMAIN) -> bytes:
+    digest = hashlib.sha256(domain + data).digest()
     der = key.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
     r, s = utils.decode_dss_signature(der)
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
-def verify_bytes(data: bytes, signature: bytes, key: ec.EllipticCurvePublicKey) -> bool:
+def verify_bytes(data: bytes, signature: bytes, key: ec.EllipticCurvePublicKey,
+                 domain: bytes = CATALOG_DOMAIN) -> bool:
     if len(signature) != SIGNATURE_SIZE:
         return False
-    digest = hashlib.sha256(data).digest()
+    digest = hashlib.sha256(domain + data).digest()
     r = int.from_bytes(signature[:32], "big")
     s = int.from_bytes(signature[32:], "big")
     der = utils.encode_dss_signature(r, s)
@@ -93,7 +108,8 @@ def verify_bytes(data: bytes, signature: bytes, key: ec.EllipticCurvePublicKey) 
 
 
 def sign_and_swap(catalog_path: Path, key_path: Path, signature_path: Path,
-                  verify_key: ec.EllipticCurvePublicKey, allow_crlf: bool = False) -> int:
+                  verify_key: ec.EllipticCurvePublicKey, allow_crlf: bool = False,
+                  domain: bytes = CATALOG_DOMAIN) -> int:
     """Sign to a temporary file, verify it, then atomically move it into place.
 
     On any failure the existing signature file (if any) is left untouched and
@@ -104,12 +120,12 @@ def sign_and_swap(catalog_path: Path, key_path: Path, signature_path: Path,
         print(f"ERROR: {catalog_path} contains CR bytes (\\r). Signed files must use LF line endings for byte-stability. Pass --allow-crlf to override.")
         return 1
 
-    digest_hex = hashlib.sha256(data).hexdigest()
+    digest_hex = hashlib.sha256(domain + data).hexdigest()
     print(f"SHA-256 of signed bytes: {digest_hex}")
     key = load_private_key(key_path)
 
-    signature = sign_bytes(data, key)
-    if not verify_bytes(data, signature, verify_key):
+    signature = sign_bytes(data, key, domain)
+    if not verify_bytes(data, signature, verify_key, domain):
         # Signing and verification use the same bytes, so this indicates a
         # broken toolchain or a non-P-256 trust key; refuse to publish.
         print("ERROR: the freshly generated signature failed verification "
@@ -151,7 +167,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="Allow signing files containing CR bytes (\\r)")
     parser.add_argument("--signature", help="Signature file (default: <catalog>.sig)")
     parser.add_argument("--verify", action="store_true", help="Verify instead of signing")
+    parser.add_argument("--domain", choices=sorted(DOMAINS), default="catalog",
+                        help="Artifact domain bound into the signature "
+                             "(default: catalog; use releases for releases.json)")
     args = parser.parse_args(argv)
+    domain = DOMAINS[args.domain]
 
     catalog_path = Path(args.catalog)
     if not catalog_path.exists():
@@ -172,9 +192,10 @@ def main(argv: list[str] | None = None) -> int:
         if not signature_path.exists():
             print(f"ERROR: signature not found: {signature_path}")
             return 1
-        digest_hex = hashlib.sha256(data).hexdigest()
+        digest_hex = hashlib.sha256(domain + data).hexdigest()
         print(f"SHA-256 of verified bytes: {digest_hex}")
-        ok = verify_bytes(data, signature_path.read_bytes(), load_public_key(public_key_path))
+        ok = verify_bytes(data, signature_path.read_bytes(),
+                          load_public_key(public_key_path), domain)
         print(f"Signature: {'OK' if ok else 'FAILED'} ({catalog_path})")
         return 0 if ok else 1
 
@@ -191,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signature_path.parent.mkdir(parents=True, exist_ok=True)
     return sign_and_swap(catalog_path, Path(args.key), signature_path, verify_key,
-                         allow_crlf=args.allow_crlf)
+                         allow_crlf=args.allow_crlf, domain=domain)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,15 @@ var
 
 function IsHttpsUrl(const AUrl: string): Boolean;
 function DownloadToBytes(const AUrl: string): TBytes;
+/// True when the declared Content-Length or the bytes received so far exceed
+/// the catalog download cap. Exposed so the transfer guard is unit-testable
+/// without a live server.
+function CatalogDownloadCapExceeded(const ADeclaredLength,
+  AReceivedBytes: Int64): Boolean;
+/// Enforces the signed-catalog freshness policy: generatedAt must be present,
+/// parsable as RFC3339, and no older than CatalogMaxAgeDays. Raises
+/// EPortappixCatalogError (fail closed) on any violation.
+procedure ValidateCatalogFreshness(const AGeneratedAt: string);
 
 implementation
 
@@ -107,6 +116,25 @@ end;
 
 const
   MaxCatalogDownloadBytes: Int64 = 10 * 1024 * 1024;
+  // Signed catalogs carry generatedAt; older metadata is refused so a replay
+  // of a long-expired catalog cannot resurrect withdrawn apps.
+  CatalogMaxAgeDays = 90;
+
+function CatalogDownloadCapExceeded(const ADeclaredLength,
+  AReceivedBytes: Int64): Boolean;
+begin
+  Result := ((ADeclaredLength > 0) and (ADeclaredLength > MaxCatalogDownloadBytes)) or
+    (AReceivedBytes > MaxCatalogDownloadBytes);
+end;
+
+procedure ValidateCatalogFreshness(const AGeneratedAt: string);
+var
+  ErrorMessage: string;
+begin
+  if not IsWithinMaxAge(AGeneratedAt, CatalogMaxAgeDays, 'The signed catalog',
+    ErrorMessage) then
+    raise EPortappixCatalogError.Create(ErrorMessage);
+end;
 
 function DownloadToBytes(const AUrl: string): TBytes;
 var
@@ -117,11 +145,44 @@ var
   ReadChunk: array[0..65535] of Byte;
   TotalRead: Int64;
   BytesRead: Integer;
+  CapExceeded: Boolean;
 begin
   Client := THTTPClient.Create;
   try
     Client.UserAgent := 'Portappix';
-    Response := Client.Get(AUrl);
+    CapExceeded := False;
+    // Enforce the cap DURING the transfer. The callback sees the declared
+    // Content-Length (when present) and the running byte count, so an
+    // oversized body is cancelled instead of being fully buffered first.
+    Client.ReceiveDataCallback :=
+      procedure(const Sender: TObject; AContentLength, AReadCount: Int64;
+        var AAbort: Boolean)
+      begin
+        if CatalogDownloadCapExceeded(AContentLength, AReadCount) then
+        begin
+          CapExceeded := True;
+          AAbort := True;
+        end;
+      end;
+
+    try
+      Response := Client.Get(AUrl);
+    except
+      on E: Exception do
+      begin
+        if CapExceeded then
+          raise EPortappixCatalogError.CreateFmt(
+            'Catalog download from "%s" exceeds size limit of %d bytes.',
+            [AUrl, MaxCatalogDownloadBytes]);
+        raise;
+      end;
+    end;
+
+    if CapExceeded then
+      raise EPortappixCatalogError.CreateFmt(
+        'Catalog download from "%s" exceeds size limit of %d bytes.',
+        [AUrl, MaxCatalogDownloadBytes]);
+
     if Response = nil then
       raise EPortappixCatalogError.CreateFmt('Unable to download "%s".', [AUrl]);
     if (Response.StatusCode < 200) or (Response.StatusCode >= 300) then
@@ -313,6 +374,13 @@ begin
         raise EPortappixCatalogError.Create('Catalog JSON must contain an object.');
 
       RootObject := TJSONObject(JsonValue);
+
+      // Freshness is part of the signed content. Only verified catalogs are
+      // checked here: an unsigned catalog is a development artifact and is
+      // never accepted by a release build in the first place.
+      if FSignatureVerified then
+        ValidateCatalogFreshness(ReadOptionalString(RootObject, 'generatedAt'));
+
       AppsValue := RootObject.GetValue('apps');
       if AppsValue = nil then
         raise EPortappixCatalogError.Create('Catalog JSON must contain an "apps" array.');

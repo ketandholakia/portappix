@@ -6,6 +6,7 @@ uses
   Winapi.Windows,
   System.SysUtils,
   System.Classes,
+  System.Hash,
   Portappix.Common;
 
 type
@@ -21,6 +22,13 @@ const
     '4543533120000000DE8A5F92FA779AA955D7B70394B98F03F3E8B8903D40384C9A3A003D' +
     '3AFEC2772B418796C385464E44921354D45520754CA688C1D0C89B6DC25400D40A4D6C56';
 
+  // Domain separation: one key signs both artifacts, so every signature is
+  // bound to the artifact type by hashing "<domain>\n" before the content.
+  // The trailing newline makes the tag unambiguous (no domain is a prefix of
+  // another after the terminator).
+  CatalogSignatureDomain = 'portappix/catalog/v1';
+  ReleasesSignatureDomain = 'portappix/releases/v1';
+
 {$IFDEF PORTAPPIX_TESTUPDATE}
   PortappixTestUpdateMarker = 'PORTAPPIX-TESTUPDATE-BUILD-2026-11-10';
   {$I PortappixTestKey.inc}
@@ -33,9 +41,18 @@ const
 
 function HexToBytes(const AHex: string): TBytes;
 function CatalogPublicKeyBlob: TBytes;
+/// SHA-256 over "<ADomain>\n" || AContent. Verification of signed artifacts
+/// must use the matching domain; the digest is what BCrypt* checks.
+function SignatureDigest(const ADomain: string; const AContent: TBytes): TBytes;
+function VerifySignatureDigest(const ADigest, ASignature, APublicKey: TBytes): Boolean;
+function VerifySignatureForDomain(const ADomain: string;
+  const AContent, ASignature, APublicKey: TBytes): Boolean;
+/// Low-level primitive: verifies a signature over SHA-256(AContent) with no
+/// domain tag. Prefer the domain-specific wrappers for artifacts.
 function VerifySignatureWithKey(const AContent, ASignature, APublicKey: TBytes): Boolean;
 function VerifySignature(const AContent, ASignature: TBytes): Boolean;
 function VerifySignatureForCatalog(const AContent, ASignature: TBytes): Boolean;
+function VerifySignatureForReleases(const AContent, ASignature: TBytes): Boolean;
 
 implementation
 
@@ -62,6 +79,11 @@ var
   Value: Integer;
 begin
   Clean := AHex.Trim;
+  // An odd number of hex digits cannot be a byte string. Silently dropping
+  // the trailing nibble would accept a truncated key or signature, so refuse.
+  if Odd(Length(Clean)) then
+    raise EPortappixSignatureError.Create(
+      'Invalid hexadecimal key material: odd number of digits.');
   SetLength(Result, Length(Clean) div 2);
   for var Index := 0 to High(Result) do
   begin
@@ -80,25 +102,35 @@ begin
   Result := HexToBytes(CatalogPublicKeyHex);
 end;
 
-function VerifySignatureWithKey(const AContent, ASignature, APublicKey: TBytes): Boolean;
+function SignatureDigest(const ADomain: string; const AContent: TBytes): TBytes;
+var
+  Hash: THashSHA2;
+  DomainBytes: TBytes;
+begin
+  if ADomain = '' then
+    raise EPortappixSignatureError.Create('Signature domain must not be empty.');
+  Hash := THashSHA2.Create(THashSHA2.TSHA2Version.SHA256);
+  DomainBytes := TEncoding.UTF8.GetBytes(ADomain + #10);
+  Hash.Update(DomainBytes);
+  if Length(AContent) > 0 then
+    Hash.Update(AContent);
+  Result := Hash.HashAsBytes;
+end;
+
+function VerifySignatureDigest(const ADigest, ASignature, APublicKey: TBytes): Boolean;
 var
   Algorithm: THandle;
   Key: THandle;
   Status: TPortappixNtStatus;
-  Hash: TBytes;
 begin
   Result := False;
-  if Length(AContent) = 0 then
+  if Length(ADigest) <> 32 then
     Exit;
   if Length(ASignature) <> 64 then
     Exit;
   // Fail closed on any public key that is not a complete 72-byte P-256
   // ECCPUBLICBLOB (magic + key length + X + Y).
   if Length(APublicKey) <> 72 then
-    Exit;
-
-  Hash := Sha256Raw(AContent);
-  if Length(Hash) <> 32 then
     Exit;
 
   Algorithm := 0;
@@ -114,7 +146,7 @@ begin
       Exit(False);
 
     try
-      Status := BCryptVerifySignature(Key, nil, PByte(@Hash[0]), Length(Hash),
+      Status := BCryptVerifySignature(Key, nil, PByte(@ADigest[0]), Length(ADigest),
         PByte(@ASignature[0]), Length(ASignature), 0);
       Result := Status = 0;
     finally
@@ -123,6 +155,27 @@ begin
   finally
     BCryptCloseAlgorithmProvider(Algorithm, 0);
   end;
+end;
+
+function VerifySignatureForDomain(const ADomain: string;
+  const AContent, ASignature, APublicKey: TBytes): Boolean;
+begin
+  Result := False;
+  if Length(AContent) = 0 then
+    Exit;
+  Result := VerifySignatureDigest(SignatureDigest(ADomain, AContent), ASignature,
+    APublicKey);
+end;
+
+function VerifySignatureWithKey(const AContent, ASignature, APublicKey: TBytes): Boolean;
+var
+  Hash: TBytes;
+begin
+  Result := False;
+  if Length(AContent) = 0 then
+    Exit;
+  Hash := Sha256Raw(AContent);
+  Result := VerifySignatureDigest(Hash, ASignature, APublicKey);
 end;
 
 function VerifySignature(const AContent, ASignature: TBytes): Boolean;
@@ -134,8 +187,21 @@ begin
 end;
 
 function VerifySignatureForCatalog(const AContent, ASignature: TBytes): Boolean;
+var
+  PublicKey: TBytes;
 begin
-  Result := VerifySignature(AContent, ASignature);
+  PublicKey := CatalogPublicKeyBlob;
+  Result := VerifySignatureForDomain(CatalogSignatureDomain, AContent, ASignature,
+    PublicKey);
+end;
+
+function VerifySignatureForReleases(const AContent, ASignature: TBytes): Boolean;
+var
+  PublicKey: TBytes;
+begin
+  PublicKey := CatalogPublicKeyBlob;
+  Result := VerifySignatureForDomain(ReleasesSignatureDomain, AContent, ASignature,
+    PublicKey);
 end;
 
 end.

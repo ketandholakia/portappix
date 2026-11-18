@@ -46,6 +46,9 @@ type
     procedure AtomicSwap(const ATempDir, AFinalDir, APrevDir: string);
     function SanitizeFileComponent(const AValue: string): string;
     procedure ValidateExtractedManifest(const AppDef: TCatalogApp; const ATempDir: string);
+    /// Applies the pending queue against an already verified catalog.
+    procedure ApplyPendingQueue(const ACatalog: TPortappixCatalog;
+      const AProgress: TDownloadProgressEvent);
     function PendingFile: string;
     function LoadPendingUpdates: TObjectList<TCatalogApp>;
     procedure SavePendingUpdates(const AUpdates: TObjectList<TCatalogApp>);
@@ -57,6 +60,13 @@ type
     procedure QueueUpdate(const AppDef: TCatalogApp);
     procedure RemovePendingUpdate(const AAppId: string);
     procedure ApplyPendingUpdates(const AProgress: TDownloadProgressEvent = nil);
+{$IFDEF PORTAPPIX_TESTUPDATE}
+    /// Test-only: applies the queue against a caller-supplied catalog so the
+    /// apply logic can be exercised without a signing key. Never compiled
+    /// into a release build; production always verifies the on-disk catalog.
+    procedure ApplyPendingUpdatesAgainstCatalog(const ACatalog: TPortappixCatalog;
+      const AProgress: TDownloadProgressEvent = nil);
+{$ENDIF}
     function PendingUpdateIds: TArray<string>;
     function HasPendingUpdate(const AAppId: string): Boolean;
     procedure ValidateUpdateAllowed(const AIncoming: TPortappixManifest);
@@ -1062,9 +1072,59 @@ end;
 procedure TPortappixPackageManager.ApplyPendingUpdates(
   const AProgress: TDownloadProgressEvent);
 var
-  Pending: TObjectList<TCatalogApp>;
   Catalog: TPortappixCatalog;
   CatalogPath: string;
+begin
+  if Length(PendingUpdateIds) = 0 then
+    Exit;
+
+  CatalogPath := TPath.Combine(FRootPath, 'catalog.json');
+  if not TFile.Exists(CatalogPath) then
+    CatalogPath := TPath.Combine(FCacheDir, 'catalog.json');
+
+  if not TFile.Exists(CatalogPath) then
+  begin
+    Log(Format('Catalog file not found at "%s"; keeping pending updates queue.', [CatalogPath]));
+    Exit;
+  end;
+
+  Catalog := TPortappixCatalog.Create;
+  try
+    try
+      Catalog.LoadFromFile(CatalogPath);
+      if not Catalog.SignatureVerified then
+      begin
+        Log('Catalog signature could not be verified; keeping pending updates queue.');
+        Exit;
+      end;
+    except
+      on E: Exception do
+      begin
+        Log(Format('Unable to verify pending updates against catalog: %s', [E.Message]));
+        Exit;
+      end;
+    end;
+
+    ApplyPendingQueue(Catalog, AProgress);
+  finally
+    Catalog.Free;
+  end;
+end;
+
+{$IFDEF PORTAPPIX_TESTUPDATE}
+procedure TPortappixPackageManager.ApplyPendingUpdatesAgainstCatalog(
+  const ACatalog: TPortappixCatalog; const AProgress: TDownloadProgressEvent);
+begin
+  if ACatalog = nil then
+    raise EPortappixPackageError.Create('Catalog must not be nil.');
+  ApplyPendingQueue(ACatalog, AProgress);
+end;
+{$ENDIF}
+
+procedure TPortappixPackageManager.ApplyPendingQueue(
+  const ACatalog: TPortappixCatalog; const AProgress: TDownloadProgressEvent);
+var
+  Pending: TObjectList<TCatalogApp>;
   CatalogApp: TCatalogApp;
   InstalledManifestPath: string;
   Installed: TPortappixManifest;
@@ -1074,104 +1134,74 @@ begin
     if Pending.Count = 0 then
       Exit;
 
-    CatalogPath := TPath.Combine(FRootPath, 'catalog.json');
-    if not TFile.Exists(CatalogPath) then
-      CatalogPath := TPath.Combine(FCacheDir, 'catalog.json');
-
-    if not TFile.Exists(CatalogPath) then
+    // Iterate downwards: applied or dropped entries are removed from the same list.
+    for var Index := Pending.Count - 1 downto 0 do
     begin
-      Log(Format('Catalog file not found at "%s"; keeping pending updates queue.', [CatalogPath]));
-      Exit;
-    end;
+      var Def := Pending[Index];
 
-    Catalog := TPortappixCatalog.Create;
-    try
-      try
-        Catalog.LoadFromFile(CatalogPath);
-        if not Catalog.SignatureVerified then
-        begin
-          Log('Catalog signature could not be verified; keeping pending updates queue.');
-          Exit;
+      CatalogApp := ACatalog.FindById(Def.Id);
+      if CatalogApp = nil then
+      begin
+        Log(Format('Pending update for "%s" is not in the signed catalog; discarding.', [Def.Id]));
+        Pending.Delete(Index);
+        SavePendingUpdates(Pending);
+        Continue;
+      end;
+
+      InstalledManifestPath := TPath.Combine(FAppsDir,
+        SanitizeFileComponent(CatalogApp.Id) + '\app.json');
+      if TFile.Exists(InstalledManifestPath) then
+      begin
+        Installed := nil;
+        try
+          try
+            Installed := TPortappixManifest.LoadFromFile(InstalledManifestPath);
+            var IsNoNewer := False;
+            if (Installed.Version <> '') and (CatalogApp.Version <> '') then
+            begin
+              var CatVer, InstVer: TPortappixSemVer;
+              if TPortappixSemVer.TryParse(CatalogApp.Version, CatVer) and
+                 TPortappixSemVer.TryParse(Installed.Version, InstVer) then
+                IsNoNewer := TPortappixSemVer.Compare(CatVer, InstVer) <= 0
+              else
+                IsNoNewer := SameText(CatalogApp.Version, Installed.Version);
+            end;
+            if IsNoNewer then
+            begin
+              Log(Format('Pending update for "%s" skipped: catalog version %s is no newer than installed version %s.',
+                [CatalogApp.Id, CatalogApp.Version, Installed.Version]));
+              Pending.Delete(Index);
+              SavePendingUpdates(Pending);
+              Continue;
+            end;
+          except
+            on E: Exception do
+              Log(Format('Could not read installed manifest for "%s": %s', [CatalogApp.Id, E.Message]));
+          end;
+        finally
+          Installed.Free;
         end;
+      end;
+
+      if IsAppRunning(FRootPath, CatalogApp.Id) then
+      begin
+        Log(Format('"%s" is still running; keeping its queued update to %s.',
+          [CatalogApp.Id, CatalogApp.Version]));
+        Continue;
+      end;
+
+      try
+        Log(Format('Applying the queued update for "%s" to %s using catalog URL %s and hash %s.',
+          [CatalogApp.Id, CatalogApp.Version, CatalogApp.Url, CatalogApp.Sha256]));
+        InstallApp(CatalogApp, AProgress);
+        Pending.Delete(Index);
+        SavePendingUpdates(Pending);
+        Log(Format('Queued update for "%s" applied. Data\%s was untouched.', [CatalogApp.Id, CatalogApp.Id]));
       except
         on E: Exception do
-        begin
-          Log(Format('Unable to verify pending updates against catalog: %s', [E.Message]));
-          Exit;
-        end;
+          Log(Format('Queued update for "%s" failed and stays queued: %s',
+            [CatalogApp.Id, E.Message]));
       end;
-
-      // Iterate downwards: applied or dropped entries are removed from the same list.
-      for var Index := Pending.Count - 1 downto 0 do
-      begin
-        var Def := Pending[Index];
-
-        CatalogApp := Catalog.FindById(Def.Id);
-        if CatalogApp = nil then
-        begin
-          Log(Format('Pending update for "%s" is not in the signed catalog; discarding.', [Def.Id]));
-          Pending.Delete(Index);
-          SavePendingUpdates(Pending);
-          Continue;
-        end;
-
-        InstalledManifestPath := TPath.Combine(FAppsDir,
-          SanitizeFileComponent(CatalogApp.Id) + '\app.json');
-        if TFile.Exists(InstalledManifestPath) then
-        begin
-          Installed := nil;
-          try
-            try
-              Installed := TPortappixManifest.LoadFromFile(InstalledManifestPath);
-              var IsNoNewer := False;
-              if (Installed.Version <> '') and (CatalogApp.Version <> '') then
-              begin
-                var CatVer, InstVer: TPortappixSemVer;
-                if TPortappixSemVer.TryParse(CatalogApp.Version, CatVer) and
-                   TPortappixSemVer.TryParse(Installed.Version, InstVer) then
-                  IsNoNewer := TPortappixSemVer.Compare(CatVer, InstVer) <= 0
-                else
-                  IsNoNewer := SameText(CatalogApp.Version, Installed.Version);
-              end;
-              if IsNoNewer then
-              begin
-                Log(Format('Pending update for "%s" skipped: catalog version %s is no newer than installed version %s.',
-                  [CatalogApp.Id, CatalogApp.Version, Installed.Version]));
-                Pending.Delete(Index);
-                SavePendingUpdates(Pending);
-                Continue;
-              end;
-            except
-              on E: Exception do
-                Log(Format('Could not read installed manifest for "%s": %s', [CatalogApp.Id, E.Message]));
-            end;
-          finally
-            Installed.Free;
-          end;
-        end;
-
-        if IsAppRunning(FRootPath, CatalogApp.Id) then
-        begin
-          Log(Format('"%s" is still running; keeping its queued update to %s.',
-            [CatalogApp.Id, CatalogApp.Version]));
-          Continue;
-        end;
-
-        try
-          Log(Format('Applying the queued update for "%s" to %s using catalog URL %s and hash %s.',
-            [CatalogApp.Id, CatalogApp.Version, CatalogApp.Url, CatalogApp.Sha256]));
-          InstallApp(CatalogApp, AProgress);
-          Pending.Delete(Index);
-          SavePendingUpdates(Pending);
-          Log(Format('Queued update for "%s" applied. Data\%s was untouched.', [CatalogApp.Id, CatalogApp.Id]));
-        except
-          on E: Exception do
-            Log(Format('Queued update for "%s" failed and stays queued: %s',
-              [CatalogApp.Id, E.Message]));
-        end;
-      end;
-    finally
-      Catalog.Free;
     end;
   finally
     Pending.Free;

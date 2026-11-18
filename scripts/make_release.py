@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from sign_catalog import load_private_key, sign_bytes  # noqa: E402
+from sign_catalog import load_private_key, sign_bytes, RELEASES_DOMAIN  # noqa: E402
 from package_guard import check_archive, format_findings, path_findings  # noqa: E402
 
 SEMVER_RE = re.compile(
@@ -215,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     releases_path.write_text(json.dumps(releases, indent=2) + "\n", encoding="utf-8")
 
     key = load_private_key(Path(args.key))
-    signature = sign_bytes(releases_path.read_bytes(), key)
+    signature = sign_bytes(releases_path.read_bytes(), key, RELEASES_DOMAIN)
     signature_path = out / "releases.json.sig"
     signature_path.write_bytes(signature)
 
