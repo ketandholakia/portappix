@@ -345,6 +345,102 @@ begin
     Result.Free;
   end;
 
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('/Users/x', Result),
+      'Policy rejects a slash-rooted junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('//server/share', Result),
+      'Policy rejects a slash-rooted UNC junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('D:\x\{data}', Result),
+      'Policy rejects {data} when it is a later path component');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('data{x}', Result),
+      'Policy rejects a manifest token embedded mid-component');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionTarget('{data}\sub', Result),
+      'Policy accepts {data}\sub');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionTarget('sub\dir', Result),
+      'Policy accepts a truly relative junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.ssh', Result),
+      'Policy denies a junction over %USERPROFILE%\.ssh');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.aws\config', Result),
+      'Policy denies a junction over %USERPROFILE%\.aws');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.gnupg', Result),
+      'Policy denies a junction over %USERPROFILE%\.gnupg');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.kube', Result),
+      'Policy denies a junction over %USERPROFILE%\.kube');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.config\portappix', Result),
+      'Policy still accepts an innocuous dot-folder host');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%PROGRAMDATA%\Package Cache\x', Result),
+      'Policy denies junctions in the %PROGRAMDATA% system subtrees');
+  finally
+    Result.Free;
+  end;
+
   Env := TDictionary<string, string>.Create;
   Result := TPolicyResult.Create;
   try
@@ -370,8 +466,42 @@ begin
   Env := TDictionary<string, string>.Create;
   Result := TPolicyResult.Create;
   try
+    Env.Add('PATH', '{app}\bin;{data}\tools');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows PATH entries rooted at {app}/{data}');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATH', 'C:\evil;{app}');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a host PATH entry listed next to {app}');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
     Env.Add('PATH', '{app}\bin;%PATH%');
-    Check(TPortappixPolicy.ValidateEnvironment(Env, Result), 'Policy allows {app} PATH overrides');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a %PATH% passthrough entry (host PATH must not be inherited)');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('COMSPEC', 'C:\evil\cmd.exe');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects COMSPEC overrides (removed from the allow-list)');
   finally
     Result.Free;
     Env.Free;
@@ -462,6 +592,21 @@ begin
     Check(VApp.License = 'MIT', 'License parsed');
     Check(VApp.Redistribution = 'vendor-link-only', 'Redistribution parsed');
     Check(ContainsStr(VApp.ManifestOverlay, '-p'), 'ManifestOverlay parsed');
+
+    // Unsafe strip prefixes are rejected at parse time (R23). The JSON
+    // needs the backslashes escaped so the parser sees the real value.
+    for var BadPrefix in TArray<string>.Create('C:\Users\x', '\x', 'C:x', '..\..') do
+    begin
+      var EscapedPrefix := StringReplace(BadPrefix, '\', '\\', [rfReplaceAll]);
+      ExpectException(
+        procedure
+        begin
+          Catalog.LoadFromJson('{"apps":[{"id":"p","name":"P","version":"1.0",' +
+            '"url":"https://example.com/p.zip","sha256":"' + Sha +
+            '","size":1,"stripPrefix":"' + EscapedPrefix + '"}]}');
+        end,
+        'Catalog rejects an unsafe stripPrefix "' + BadPrefix + '"');
+    end;
 
     Catalog.LoadFromJson(GoodJson);
     Check((Catalog.FindById('demo').Kind = 'package') and
@@ -976,6 +1121,22 @@ const
   OldTrustedKeyHex =
     '4543533120000000A9ED638DB255D1CEC43A7BCA227247BD2A6A2667C8488C985732CD8A9828E522' +
     'AAF3945B6E71F5CB811E1EF272A4A3775E127A60C87F59916F6E6A10A0609E0F';
+  // A third synthetic P-256 key (test-only, generated in a temp directory and
+  // discarded) with signatures over the DOMAIN-TAGGED digests introduced by
+  // R32 domain separation. The private key never existed in the repository
+  // and only these public vectors are retained.
+  DomainPubBlobHex =
+    '454353312000000022A2E3BD574D048D00DBFBEB4502C5FCB90254858D10666F436F2F1F' +
+    '7E7C05313A0070654BD7858BAE97C0317032221993B5B7E9E3273E7122FF851D499574DE';
+  DomainCatalogSigHex =
+    'FC8151414B6CB161744D1B6BBBF76959343C21611D63EE71C7DFFCFF38966BFF669B3E39' +
+    '95886A6D3547684410244EE4D6406824B1C3224FF5A8494AEA6EC778';
+  DomainReleasesSigHex =
+    '52914F07FF4B5DED7C3562CF486232FD27C1F692701A10652790AA0EF9B96B120E8895' +
+    '279C1C95F4E18A3744F3A36BF6C7BF0B920BD5DC178A7634E2F7E72D0D';
+  DomainRawSigHex =
+    '904DC48107FFEF7DB4236D9DCC89249ABDC74DEC222228782949F1E6E8F054619C0E5BEF' +
+    '9FC2411A5526DDB8F9A479C90698BB8F8332E2F31652BD876AF69F8D';
 var
   Content: TBytes;
   NewSig: TBytes;
@@ -997,9 +1158,13 @@ begin
   Check(not SameText(CatalogPublicKeyHex, OldTrustedKeyHex),
     'Signature: the embedded trusted public key changed during rotation');
 
-  // New key acceptance.
-  Check(VerifySignatureForCatalog(Content, NewSig),
-    'Signature: trusted public key accepts a valid new-key signature');
+  // New key acceptance. The trusted pin still verifies raw-content signatures
+  // through the low-level primitive; artifact verification is domain-bound
+  // from R32 on, so the legacy raw signature is NOT a catalog signature.
+  Check(not SameText(CatalogPublicKeyHex, OldTrustedKeyHex),
+    'Signature: the embedded trusted public key changed during rotation');
+  Check(not VerifySignatureForCatalog(Content, NewSig),
+    'Signature: a legacy raw-content signature is not accepted as a catalog signature');
   Check(VerifySignatureWithKey(Content, NewSig, CatalogPublicKeyBlob),
     'Signature: VerifySignatureWithKey accepts the new key via the embedded blob');
 
@@ -1044,6 +1209,36 @@ begin
   // Empty content is refused, consistent with the pre-rotation policy.
   Check(not VerifySignatureForCatalog(nil, NewSig),
     'Signature: empty catalog content is rejected');
+
+  // Domain separation (R32): signatures are bound to the artifact type by
+  // hashing "<domain>\n" before the content.
+  var DomainPub := HexToBytes(DomainPubBlobHex);
+  var DomainCatalogSig := HexToBytes(DomainCatalogSigHex);
+  var DomainReleasesSig := HexToBytes(DomainReleasesSigHex);
+  var DomainRawSig := HexToBytes(DomainRawSigHex);
+  Check(VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainCatalogSig, DomainPub),
+    'Signature: a catalog-domain signature verifies for the catalog domain');
+  Check(VerifySignatureForDomain(ReleasesSignatureDomain, Content,
+    DomainReleasesSig, DomainPub),
+    'Signature: a releases-domain signature verifies for the releases domain');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainReleasesSig, DomainPub),
+    'Signature: a releases-domain signature is rejected as a catalog signature');
+  Check(not VerifySignatureForDomain(ReleasesSignatureDomain, Content,
+    DomainCatalogSig, DomainPub),
+    'Signature: a catalog-domain signature is rejected as a releases signature');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainRawSig, DomainPub),
+    'Signature: an untagged (raw) signature is rejected for a domain');
+  Check(VerifySignatureWithKey(Content, DomainRawSig, DomainPub),
+    'Signature: the low-level raw primitive still verifies untagged content');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainCatalogSig, OtherPub),
+    'Signature: a domain signature does not verify under another key');
+  Check(not VerifySignatureDigest(Copy(SignatureDigest(CatalogSignatureDomain,
+    Content), 0, 31), DomainCatalogSig, DomainPub),
+    'Signature: a truncated digest is rejected');
 end;
 
 procedure TestJournal(const ARoot: string);
@@ -4628,6 +4823,7 @@ var
   RepoCatalog: string;
   RepoSig: string;
   LogOutput: TStringList;
+  FixtureCatalog: TPortappixCatalog;
 begin
   RepoCatalog := 'catalog.json';
   if not TFile.Exists(RepoCatalog) then
@@ -4687,8 +4883,16 @@ begin
       'Unverifiable catalog keeps the pending updates queue intact');
     Manager.RemovePendingUpdate('fastfetch');
 
+    // Steps 5-7 exercise the apply logic itself. The signature gate is
+    // covered by step 4 above and by TestCatalogSignatureEnforcement; the
+    // checked-in production catalog is signed with the operator key, which a
+    // test build does not hold, so the parsed catalog is injected here. The
+    // seam exists only in PORTAPPIX_TESTUPDATE builds.
+{$IFDEF PORTAPPIX_TESTUPDATE}
+    FixtureCatalog := TPortappixCatalog.Create;
+    FixtureCatalog.LoadFromJson(TFile.ReadAllText(RepoCatalog, TEncoding.UTF8));
+
     // 5. Unknown ids are dropped
-    TFile.Copy(RepoSig, SigPath, True); // restore valid signature
     var UnknownApp := TCatalogApp.Create;
     try
       UnknownApp.Id := 'nonexistent-app-xyz';
@@ -4698,7 +4902,7 @@ begin
       UnknownApp.Free;
     end;
     Check(Manager.HasPendingUpdate('nonexistent-app-xyz'), 'Unknown app is queued');
-    Manager.ApplyPendingUpdates;
+    Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog);
     Check(not Manager.HasPendingUpdate('nonexistent-app-xyz'),
       'Unknown app ID is dropped during apply');
 
@@ -4715,7 +4919,7 @@ begin
       NoNewerApp.Free;
     end;
     Check(Manager.HasPendingUpdate('everything'), 'everything queued');
-    Manager.ApplyPendingUpdates;
+    Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog);
     Check(not Manager.HasPendingUpdate('everything'),
       'Queued update with catalog version no newer than installed is dropped');
 
@@ -4739,7 +4943,7 @@ begin
       TFile.WriteAllText(TPath.Combine(ARoot, 'Apps\fastfetch\app.json'),
         '{"id":"fastfetch","exe":"fastfetch.exe","version":"1.0.0"}', TEncoding.UTF8);
 
-      Manager.ApplyPendingUpdates(
+      Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog,
         procedure(const AId: string; ARead, ATotal: Int64; var AAbort: Boolean)
         begin
           AAbort := True;
@@ -4759,7 +4963,9 @@ begin
       LogOutput.Free;
       Manager.OnLog := nil;
     end;
+{$ENDIF}
   finally
+    FixtureCatalog.Free;
     Manager.Free;
   end;
 end;
@@ -4954,6 +5160,278 @@ begin
   end;
 end;
 
+procedure TestQuoteArgumentAndHex;
+begin
+  Check(QuoteArgument('') = '""',
+    'QuoteArgument: an empty value becomes an empty quoted argument');
+  Check(QuoteArgument('plain') = '"plain"', 'QuoteArgument: a plain value is quoted');
+  Check(QuoteArgument('C:\Program Files\App') = '"C:\Program Files\App"',
+    'QuoteArgument: embedded spaces stay inside the quotes');
+  Check(QuoteArgument('a\') = '"a\\"',
+    'QuoteArgument: a trailing backslash is doubled before the closing quote');
+  Check(QuoteArgument('a"b') = '"a\"b"',
+    'QuoteArgument: an embedded quote is escaped');
+  Check(QuoteArgument('a\"b') = '"a\\\"b"',
+    'QuoteArgument: a backslash before an embedded quote is doubled');
+  Check(QuoteArgument('C:\dir\') = '"C:\dir\\"',
+    'QuoteArgument: a path ending in a separator keeps the separator');
+
+  ExpectException(
+    procedure
+    begin
+      HexToBytes('ABC');
+    end,
+    'HexToBytes rejects odd-length input');
+  ExpectException(
+    procedure
+    begin
+      HexToBytes('ZZ');
+    end,
+    'HexToBytes rejects non-hexadecimal input');
+  Check(Length(HexToBytes('00FF')) = 2, 'HexToBytes still decodes even-length input');
+end;
+
+procedure TestCatalogFreshnessAndCaps;
+begin
+  ValidateCatalogFreshness(DateToISO8601(Now));
+  Check(True, 'Catalog freshness: a fresh timestamp is accepted');
+
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('');
+    end,
+    'Catalog freshness: a missing generatedAt is rejected');
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('2020-01-01T00:00:00Z');
+    end,
+    'Catalog freshness: a stale generatedAt is rejected');
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('not-a-date');
+    end,
+    'Catalog freshness: a malformed generatedAt is rejected');
+
+  Check(not CatalogDownloadCapExceeded(0, 1024),
+    'Download cap: a small body is allowed');
+  Check(CatalogDownloadCapExceeded(11 * 1024 * 1024, 0),
+    'Download cap: an oversized declared Content-Length is rejected up front');
+  Check(CatalogDownloadCapExceeded(0, 11 * 1024 * 1024),
+    'Download cap: an oversized stream is cancelled mid-transfer');
+  Check(CatalogDownloadCapExceeded(11 * 1024 * 1024, 16),
+    'Download cap: a lying declared length does not bypass the cap');
+end;
+
+procedure TestFileAndRegistryComponents;
+begin
+  Check(not IsSafeFileComponent('name.'),
+    'IsSafeFileComponent rejects a trailing dot');
+  Check(not IsSafeFileComponent('name '),
+    'IsSafeFileComponent rejects a trailing space');
+  Check(IsSafeFileComponent('name.txt'),
+    'IsSafeFileComponent still accepts an ordinary file name');
+  Check(not IsSafeFileComponent('..'), 'IsSafeFileComponent rejects ..');
+
+  Check(IsSafeRegistryKeyComponent('My*Key'),
+    'Registry components allow * (legal in key names)');
+  Check(IsSafeRegistryKeyComponent('Name:WithColon'),
+    'Registry components allow : (legal in key names)');
+  Check(IsSafeRegistryKeyComponent('Name.'),
+    'Registry components allow a trailing dot');
+  Check(not IsSafeRegistryKeyComponent(''),
+    'Registry components reject an empty name');
+  Check(not IsSafeRegistryKeyComponent('a\b'),
+    'Registry components reject a backslash');
+  Check(not IsSafeRegistryKeyComponent('a'#1'b'),
+    'Registry components reject control characters');
+end;
+
+procedure TestSafeDeleteTree(const ARoot: string);
+var
+  Tree, Canary, Nested, LinkPath: string;
+begin
+  Tree := TPath.Combine(ARoot, 'safedelete-tree');
+  Canary := TPath.Combine(ARoot, 'safedelete-canary');
+  Nested := TPath.Combine(Tree, 'nested');
+  LinkPath := TPath.Combine(Tree, 'link');
+  ForceDirectories(Nested);
+  ForceDirectories(Canary);
+  WriteTextFile(TPath.Combine(Tree, 'file.txt'), 'tree file');
+  WriteTextFile(TPath.Combine(Nested, 'deep.txt'), 'nested file');
+  WriteTextFile(TPath.Combine(Canary, 'keep.txt'), 'canary content');
+
+  if not CreateJunction(LinkPath, Canary) then
+  begin
+    Check(False, 'SafeDeleteTree: fixture junction could not be created');
+    Exit;
+  end;
+  Check(IsReparsePoint(LinkPath), 'SafeDeleteTree: fixture junction exists');
+
+  SafeDeleteTree(Tree);
+
+  Check(not TDirectory.Exists(Tree), 'SafeDeleteTree removes the tree');
+  Check(not IsReparsePoint(LinkPath), 'SafeDeleteTree removes the junction link');
+  Check(TDirectory.Exists(Canary),
+    'SafeDeleteTree leaves the junction target directory in place');
+  Check(TFile.Exists(TPath.Combine(Canary, 'keep.txt')) and
+    (TFile.ReadAllText(TPath.Combine(Canary, 'keep.txt')) = 'canary content'),
+    'SafeDeleteTree never follows a junction: the canary survives');
+
+  SafeDeleteTree(Tree);
+  Check(not TDirectory.Exists(Tree), 'SafeDeleteTree is idempotent for a missing path');
+end;
+
+procedure TestStripArchivePrefixContainment(const ARoot: string);
+var
+  Dest, Canary: string;
+begin
+  Dest := TPath.Combine(ARoot, 'strip-dest');
+  Canary := TPath.Combine(ARoot, 'strip-canary');
+  ForceDirectories(TPath.Combine(Dest, 'prefix'));
+  ForceDirectories(Canary);
+  WriteTextFile(TPath.Combine(Dest, 'prefix\app.txt'), 'payload');
+  WriteTextFile(TPath.Combine(Canary, 'keep.txt'), 'keep');
+
+  for var BadPrefix in TArray<string>.Create('C:\Users\x', '\x', 'C:x', '..\..') do
+    ExpectException(
+      procedure
+      begin
+        StripArchivePrefix(Dest, BadPrefix);
+      end,
+      'StripArchivePrefix rejects "' + BadPrefix + '"');
+
+  Check(TFile.Exists(TPath.Combine(Canary, 'keep.txt')),
+    'StripArchivePrefix never touches anything outside the destination');
+  Check(TFile.Exists(TPath.Combine(Dest, 'prefix\app.txt')),
+    'StripArchivePrefix leaves the destination intact after a rejection');
+
+  StripArchivePrefix(Dest, 'prefix');
+  Check(TFile.Exists(TPath.Combine(Dest, 'app.txt')),
+    'StripArchivePrefix flattens the prefix contents');
+  Check(not TDirectory.Exists(TPath.Combine(Dest, 'prefix')),
+    'StripArchivePrefix removes the emptied prefix chain');
+end;
+
+procedure TestZipExtractionHardening(const ARoot: string);
+var
+  Payload: string;
+  ZipPath, Dest: string;
+  Zip: TZipFile;
+  Manager: TPortappixPackageManager;
+begin
+  Payload := WriteTextFile(TPath.Combine(ARoot, 'zip-hardening-payload.txt'), 'x');
+  Manager := TPortappixPackageManager.Create(ARoot);
+  try
+    // 1. A directory entry carrying an Alternate Data Stream separator is
+    //    rejected exactly like a file entry is.
+    ZipPath := TPath.Combine(ARoot, 'zip-dir-ads.zip');
+    Zip := TZipFile.Create;
+    try
+      Zip.Open(ZipPath, TZipMode.zmWrite);
+      Zip.Add(Payload, 'dir:stream\');
+      Zip.Close;
+    finally
+      Zip.Free;
+    end;
+    Dest := TPath.Combine(ARoot, 'zip-dir-ads-out');
+    ExpectException(
+      procedure
+      begin
+        Manager.ExtractArchive(ZipPath, Dest);
+      end,
+      'ExtractArchive rejects a directory entry with an ADS separator');
+    Check(not TDirectory.Exists(Dest),
+      'ExtractArchive cleans up after a rejected directory entry');
+
+    // 2. "." components are collapsed before the duplicate check, so "a\b"
+    //    and "a\.\b" collide.
+    ZipPath := TPath.Combine(ARoot, 'zip-dot-dup.zip');
+    Zip := TZipFile.Create;
+    try
+      Zip.Open(ZipPath, TZipMode.zmWrite);
+      Zip.Add(Payload, 'a\b.txt');
+      Zip.Add(Payload, 'a\.\b.txt');
+      Zip.Close;
+    finally
+      Zip.Free;
+    end;
+    Dest := TPath.Combine(ARoot, 'zip-dot-dup-out');
+    ExpectException(
+      procedure
+      begin
+        Manager.ExtractArchive(ZipPath, Dest);
+      end,
+      'ExtractArchive rejects entries that collide after dot-normalization');
+  finally
+    Manager.Free;
+  end;
+end;
+
+procedure TestLaunchWaitSeam(const ARoot: string);
+var
+  SourceExe, ExePath: string;
+  StartupInfo: TStartupInfo;
+  ProcessInfo: TProcessInformation;
+  CommandLine: string;
+  Job: TPortappixJob;
+  ErrorMessage: string;
+  ExitCode: DWORD;
+  StartedAt, Elapsed: UInt64;
+  Active: DWORD;
+begin
+  SourceExe := TPath.Combine(TPath.GetDirectoryName(ParamStr(0)),
+    'fakeapps\out\SingleInstance\SingleInstance.exe');
+  if not TFile.Exists(SourceExe) then
+  begin
+    Check(False, 'Launch wait: fake app missing (run tests\fakeapps\build.cmd first)');
+    Exit;
+  end;
+  ExePath := TPath.Combine(ARoot, 'wait-seam-app.exe');
+  TFile.Copy(SourceExe, ExePath, True);
+
+  SetEnvironmentVariable('PORTAPPIX_FAKE_HOLD_MS', '700');
+  Job := TPortappixJob.Create;
+  try
+    FillChar(StartupInfo, SizeOf(StartupInfo), 0);
+    StartupInfo.cb := SizeOf(StartupInfo);
+    CommandLine := QuoteArgument(ExePath);
+    UniqueString(CommandLine);
+    Check(CreateProcess(nil, PChar(CommandLine), nil, nil, False, CREATE_NO_WINDOW,
+      nil, nil, StartupInfo, ProcessInfo), 'Launch wait: the fixture process starts');
+    try
+      // Deliberately do NOT assign the process to the job: this is the shape
+      // of the old bug, where the empty job drained instantly and cleanup ran
+      // under a live application.
+      Check(Job.IsValid, 'Launch wait: the job object is valid but empty');
+      Check(Job.ActiveProcessCount(Active) and (Active = 0),
+        'Launch wait: the job really is empty (AssignProcess was not called)');
+
+      StartedAt := GetTickCount64;
+      Check(WaitForLaunchedProcess(ProcessInfo.hProcess, Job, False, ErrorMessage),
+        'Launch wait: an unassigned process is still waited on');
+      Elapsed := GetTickCount64 - StartedAt;
+      Check(Elapsed >= 500,
+        'Launch wait: the wait covered the running process instead of returning instantly');
+      Check(GetExitCodeProcess(ProcessInfo.hProcess, ExitCode) and (ExitCode = 0),
+        'Launch wait: the real exit code is returned (never STILL_ACTIVE)');
+
+      Check(not WaitForLaunchedProcess(0, Job, True, ErrorMessage),
+        'Launch wait: a missing process handle fails closed');
+      Check(not WaitForLaunchedProcess(ProcessInfo.hProcess, nil, True, ErrorMessage),
+        'Launch wait: the job branch refuses a nil job object');
+    finally
+      CloseHandle(ProcessInfo.hThread);
+      CloseHandle(ProcessInfo.hProcess);
+    end;
+  finally
+    Job.Free;
+    SetEnvironmentVariable('PORTAPPIX_FAKE_HOLD_MS', nil);
+  end;
+end;
+
 procedure TestSettings(const ARoot: string);
 var
   Settings: TPortappixSettings;
@@ -4994,8 +5472,9 @@ end;
 function ReleasesJsonFor(const AVersion, ASha256: string; ASize: Int64): string;
 begin
   Result := Format('{"schema":1,"channel":"stable","version":"%s",' +
-    '"url":"https://example.com/portappix.zip","sha256":"%s","size":%d}',
-    [AVersion, ASha256, ASize]);
+    '"url":"https://example.com/portappix.zip","sha256":"%s","size":%d,' +
+    '"releasedAt":"%s"}',
+    [AVersion, ASha256, ASize, DateToISO8601(Now)]);
 end;
 
 procedure BuildLauncherZip(const AZipPath, ANewExeContent: string);
@@ -5953,6 +6432,35 @@ begin
       ParseReleasesJson(ReleasesJsonFor('1.0.0', StringOfChar('a', 64), 0));
     end,
     'releases.json rejects size <= 0');
+
+  // Freshness (R32): the signed feed must carry releasedAt and must not be
+  // stale, otherwise a replayed descriptor could drive a downgrade.
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5}');
+    end,
+    'releases.json rejects a missing releasedAt timestamp');
+
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5,"releasedAt":"2020-01-01T00:00:00Z"}');
+    end,
+    'releases.json rejects a stale releasedAt timestamp');
+
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5,"releasedAt":"not-a-date"}');
+    end,
+    'releases.json rejects a malformed releasedAt timestamp');
 
   // Full swap/confirm/rollback flow against a local zip (no network, no spawn).
   WriteTextFile(TPath.Combine(ARoot, 'Launcher.exe'), 'old-launcher');
@@ -7928,12 +8436,19 @@ begin
     TestTokenExpansion;
     TestManifestParsing(Root);
     TestPolicy;
+    TestFileAndRegistryComponents;
     TestCatalog(Root);
+    TestCatalogFreshnessAndCaps;
     TestCatalogSignatureEnforcement(Root);
     TestZipExtraction(Root);
     TestZipBombAndHardening(Root);
+    TestZipExtractionHardening(Root);
     TestHashing;
     TestSignatureVerification;
+    TestQuoteArgumentAndHex;
+    TestSafeDeleteTree(Root);
+    TestStripArchivePrefixContainment(Root);
+    TestLaunchWaitSeam(Root);
     TestJournal(Root);
     TestTransactionPersistence(Root);
     TestTransactionOrdering(Root);
