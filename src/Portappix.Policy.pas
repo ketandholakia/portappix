@@ -56,6 +56,17 @@ const
     'Documents', 'Desktop', 'Downloads', 'OneDrive', 'Windows', 'System32',
     'Program Files', 'Program Files (x86)');
 
+  /// Dot-folders directly under %USERPROFILE% that hold credentials or
+  /// cloud/cluster control data. A junction over one of them would let an
+  /// untrusted app read or replace the user's secrets.
+  SensitiveProfileDotFolders: array[0..5] of string = (
+    '.ssh', '.aws', '.gnupg', '.kube', '.azure', '.docker');
+
+  /// %PROGRAMDATA% subtrees owned by the operating system itself. Hosting a
+  /// junction over them tampers with machine-wide state.
+  SensitiveProgramDataSubtrees: array[0..3] of string = (
+    'Microsoft', 'Package Cache', 'USOShared', 'USOPrivate');
+
 constructor TPolicyResult.Create;
 begin
   inherited Create;
@@ -170,13 +181,22 @@ begin
       end;
 
   if ((AppData <> '') and IsPathUnder(Expanded, AppData + '\Microsoft')) or
-     ((LocalAppData <> '') and IsPathUnder(Expanded, LocalAppData + '\Microsoft')) or
-     ((ProgramData <> '') and IsPathUnder(Expanded, ProgramData + '\Microsoft')) then
+     ((LocalAppData <> '') and IsPathUnder(Expanded, LocalAppData + '\Microsoft')) then
   begin
     AResult.AddError(Format('Junction host path "%s" is in a protected system folder.',
       [AHostPath]));
     Exit;
   end;
+
+  if ProgramData <> '' then
+    for var Subtree in SensitiveProgramDataSubtrees do
+      if IsPathUnder(Expanded, ProgramData + '\' + Subtree) then
+      begin
+        AResult.AddError(Format(
+          'Junction host path "%s" is in the operating-system subtree "%s".',
+          [AHostPath, Subtree]));
+        Exit;
+      end;
 
   if (AppData <> '') and IsPathUnder(Expanded, AppData) and
      not SameText(Expanded, AppData) then
@@ -194,7 +214,17 @@ begin
   begin
     Relative := FirstRelativeComponent(Expanded, Profile);
     if Relative.StartsWith('.') then
+    begin
+      for var DeniedDotFolder in SensitiveProfileDotFolders do
+        if SameText(Relative, DeniedDotFolder) then
+        begin
+          AResult.AddError(Format(
+            'Junction host path "%s" targets the sensitive profile folder "%s".',
+            [AHostPath, Relative]));
+          Exit;
+        end;
       Exit(True);
+    end;
   end;
 
   AResult.AddError(Format(
