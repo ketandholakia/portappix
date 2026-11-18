@@ -45,9 +45,9 @@ type
 implementation
 
 const
-  AllowedEnvironmentVariables: array[0..14] of string = (
+  AllowedEnvironmentVariables: array[0..13] of string = (
     'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP', 'TMP', 'HOME', 'PATH',
-    'PATHEXT', 'COMSPEC', 'PROGRAMDATA', 'PUBLIC', 'XDG_CONFIG_HOME',
+    'PATHEXT', 'PROGRAMDATA', 'PUBLIC', 'XDG_CONFIG_HOME',
     'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'USERNAME');
 
   PathLikeEnvironmentVariables: array[0..1] of string = ('PATH', 'PATHEXT');
@@ -290,6 +290,54 @@ begin
     [ATargetPath]));
 end;
 
+function IsAppOrDataPathEntry(const AEntry: string): Boolean;
+var
+  Entry: string;
+begin
+  // A PATH entry must be rooted at {app} or {data} so the expansion can never
+  // hand the app a host directory. Quoted entries (Windows allows them) are
+  // unwrapped first; nothing else is accepted.
+  Entry := AEntry.Trim;
+  if (Length(Entry) >= 2) and (Entry[1] = '"') and (Entry[Length(Entry)] = '"') then
+    Entry := Entry.Substring(1, Length(Entry) - 2).Trim;
+  Result := SameText(Entry, '{app}') or SameText(Entry, '{data}') or
+    TextStartsWith(Entry, '{app}\') or TextStartsWith(Entry, '{data}\') or
+    TextStartsWith(Entry, '{app}/') or TextStartsWith(Entry, '{data}/');
+end;
+
+function ValidatePathEntries(const AName, AValue: string;
+  const AResult: TPolicyResult): Boolean;
+var
+  Entry: string;
+  HasRootedEntry: Boolean;
+begin
+  Result := True;
+  HasRootedEntry := False;
+  for Entry in AValue.Split([';']) do
+  begin
+    var Trimmed := Entry.Trim;
+    if Trimmed = '' then
+      Continue;
+    if IsAppOrDataPathEntry(Trimmed) then
+      HasRootedEntry := True
+    else
+    begin
+      AResult.AddError(Format(
+        'PATH entry "%s" in "%s" must be rooted at {app} or {data}; host PATH entries are not permitted.',
+        [Trimmed, AName]));
+      Result := False;
+    end;
+  end;
+
+  if not HasRootedEntry then
+  begin
+    AResult.AddError(Format(
+      'Path-like environment variable "%s" must reference {app} or {data} so host PATH is not inherited wholesale.',
+      [AName]));
+    Result := False;
+  end;
+end;
+
 class function TPortappixPolicy.ValidateEnvironment(
   const AEnvironment: TDictionary<string, string>; const AResult: TPolicyResult): Boolean;
 var
@@ -343,7 +391,15 @@ begin
         Break;
       end;
 
-    if IsPathLike and not ContainsText(Pair.Value, '{app}') and
+    // PATH is stricter than the other path-like variables: every entry must
+    // be rooted at {app} or {data}, otherwise the manifest could prepend a
+    // host directory (e.g. "C:\evil;{app}") to the search order.
+    if SameText(Pair.Key, 'PATH') then
+    begin
+      if not ValidatePathEntries(Pair.Key, Pair.Value, AResult) then
+        Result := False;
+    end
+    else if IsPathLike and not ContainsText(Pair.Value, '{app}') and
        not ContainsText(Pair.Value, '{data}') then
     begin
       AResult.AddError(Format(
