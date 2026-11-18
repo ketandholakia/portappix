@@ -95,9 +95,9 @@ begin
     Exit(True);
   if (Length(APath) >= 2) and (APath[2] = ':') then
     Exit(False);
-  if (Length(APath) >= 2) and (APath[1] = '\') and (APath[2] = '\') then
-    Exit(False);
-  if APath[1] = '\' then
+  // A leading delimiter (either spelling) is rooted, never relative: this
+  // covers "\x", "\\server\share" and "/x", "//server/share" alike.
+  if (APath[1] = '\') or (APath[1] = '/') then
     Exit(False);
   Result := True;
 end;

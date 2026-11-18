@@ -206,6 +206,7 @@ class function TPortappixPolicy.ValidateJunctionTarget(const ATargetPath: string
   const AResult: TPolicyResult): Boolean;
 var
   Normalized: string;
+  Parts: TArray<string>;
 begin
   Result := False;
   if ATargetPath.Trim = '' then
@@ -214,21 +215,20 @@ begin
     Exit;
   end;
 
+  // Normalize both separators BEFORE validating: a leading "/" used to count
+  // as relative, which let an absolute path through as an {app}-relative one.
   Normalized := StringReplace(ATargetPath.Trim, '/', '\', [rfReplaceAll]);
-  for var Part in Normalized.Split(['\']) do
+  Parts := Normalized.Split(['\']);
+
+  for var Part in Parts do
     if Part = '..' then
     begin
-      AResult.AddError(Format('Junction target "%s" must not contain path traversal.', [ATargetPath]));
+      AResult.AddError(Format('Junction target "%s" must not contain path traversal.',
+        [ATargetPath]));
       Exit;
     end;
 
-  if (Normalized = '..') or ContainsStr(Normalized, '..\') or ContainsStr(Normalized, '\..') then
-  begin
-    AResult.AddError(Format('Junction target "%s" must not contain path traversal.', [ATargetPath]));
-    Exit;
-  end;
-
-  if ContainsText(ATargetPath, '{root}') or ContainsText(ATargetPath, '{app}') then
+  if ContainsText(Normalized, '{root}') or ContainsText(Normalized, '{app}') then
   begin
     AResult.AddError(Format(
       'Junction target "%s" must not reference {root} or {app}; it must live strictly inside {data}.',
@@ -236,7 +236,24 @@ begin
     Exit;
   end;
 
-  if ContainsText(ATargetPath, '{data}') or IsRelativePath(ATargetPath) then
+  // Every brace reference must be a whole, recognised token. "data{x}" is
+  // neither a relative path nor a {data} reference, so it is refused.
+  for var Part in Parts do
+    if (Part.IndexOf('{') >= 0) or (Part.IndexOf('}') >= 0) then
+      if not (SameText(Part, '{data}') or SameText(Part, '{id}')) then
+      begin
+        AResult.AddError(Format(
+          'Junction target "%s" uses an unsupported or misplaced manifest token.',
+          [ATargetPath]));
+        Exit;
+      end;
+
+  // Accepted shapes: the first component is exactly {data} (the target lives
+  // inside the portable data tree), or the whole path is relative and is
+  // therefore resolved under {data} by the runner.
+  if (Length(Parts) > 0) and SameText(Parts[0], '{data}') then
+    Exit(True);
+  if IsRelativePath(Normalized) then
     Exit(True);
 
   AResult.AddError(Format('Junction target "%s" must live inside the portable {data} directory.',

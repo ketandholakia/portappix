@@ -599,6 +599,13 @@ begin
       TargetPath := TPath.GetFullPath(TargetPath);
     TargetPath := TrimTrailingPathDelimiter(TargetPath);
 
+    // Mirror the recovery-side rule (IsCanonicalPathUnder): whatever the
+    // manifest spelled, the resolved target must stay inside Data\<id>.
+    if not IsPathUnder(TargetPath, FDataDir) then
+      raise EPortappixRunnerError.CreateFmt(
+        'Junction target "%s" resolves outside the portable data directory "%s".',
+        [TargetPath, FDataDir]);
+
     if SameText(HostPath, TargetPath) then
       raise EPortappixRunnerError.CreateFmt(
         'Junction host and target must be different: "%s".', [HostPath]);
