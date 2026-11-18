@@ -22,6 +22,7 @@ uses
   Vcl.Menus,
   Portappix.Common,
   Portappix.Icons,
+  Portappix.Junction,
   Portappix.Manifest,
   Portappix.Catalog,
   Portappix.PackageManager,
@@ -579,11 +580,21 @@ begin
     mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
     Exit;
 
+  // Never delete the install tree out from under a running process: the
+  // files are locked, and a partial delete would leave a broken app behind.
+  if TPortappixPackageManager.IsAppRunning(FRootPath, AppId) then
+  begin
+    MessageDlg('"' + Item.Caption + '" is still running. Close it before uninstalling.',
+      mtWarning, [mbOK], 0);
+    QueueStatus('Uninstall aborted: ' + Item.Caption + ' is running.');
+    Exit;
+  end;
+
   try
-    TDirectory.Delete(AppDir, True);
+    SafeDeleteTree(AppDir);
     PrevDir := AppDir + '.prev';
     if TDirectory.Exists(PrevDir) then
-      TDirectory.Delete(PrevDir, True);
+      SafeDeleteTree(PrevDir);
     if Assigned(FPackageManager) then
       FPackageManager.RemovePendingUpdate(AppId);
     QueueStatus('Uninstalled ' + Item.Caption + '. Data was preserved.');

@@ -278,7 +278,7 @@ var
   TotalCap: Int64;
 begin
   if TDirectory.Exists(ADestinationDir) then
-    TDirectory.Delete(ADestinationDir, True);
+    SafeDeleteTree(ADestinationDir);
   ForceDirectories(ADestinationDir);
 
   EntryCap := FMaxZipEntryBytes;
@@ -435,7 +435,7 @@ procedure TPortappixPackageManager.DeleteDirectoryQuiet(const ADirectory: string
 begin
   try
     if TDirectory.Exists(ADirectory) then
-      TDirectory.Delete(ADirectory, True);
+      SafeDeleteTree(ADirectory);
   except
     on E: Exception do
       Log(Format('Unable to delete directory "%s": %s', [ADirectory, E.Message]));
@@ -458,7 +458,7 @@ procedure TPortappixPackageManager.AtomicSwap(const ATempDir, AFinalDir,
 begin
   // Keep exactly one previous generation so an update can be rolled back.
   if TDirectory.Exists(APrevDir) then
-    TDirectory.Delete(APrevDir, True);
+    SafeDeleteTree(APrevDir);
 
   if TDirectory.Exists(AFinalDir) then
   begin

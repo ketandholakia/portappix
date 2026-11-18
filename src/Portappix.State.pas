@@ -500,7 +500,7 @@ begin
       end;
       if (TxDir <> '') and TDirectory.Exists(TxDir) then
         try
-          TDirectory.Delete(TxDir, True);
+          SafeDeleteTree(TxDir);
         except
         end;
       raise;

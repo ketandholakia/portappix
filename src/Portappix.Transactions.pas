@@ -1075,7 +1075,7 @@ procedure TPortappixTransaction.RemoveTransactionDirectory;
 begin
   if TDirectory.Exists(FDirectory) then
     try
-      TDirectory.Delete(FDirectory, True);
+      SafeDeleteTree(FDirectory);
     except
       on E: Exception do
         Log(Format('Unable to remove transaction directory "%s": %s',

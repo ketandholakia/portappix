@@ -484,7 +484,10 @@ begin
     end;
   end;
   try
-    TDirectory.Delete(APath, ARecursive);
+    if ARecursive then
+      SafeDeleteTree(APath)
+    else
+      TDirectory.Delete(APath, False);
     Result := True;
   except
     Exit(False);
@@ -493,7 +496,10 @@ end;
 {$ELSE}
 begin
   try
-    TDirectory.Delete(APath, ARecursive);
+    if ARecursive then
+      SafeDeleteTree(APath)
+    else
+      TDirectory.Delete(APath, False);
     Result := True;
   except
     Result := False;
@@ -1661,7 +1667,7 @@ begin
   NewExe := TPath.Combine(NewDir, LauncherFileName);
   if not TFile.Exists(NewExe) then
   begin
-    TDirectory.Delete(NewDir, True);
+    SafeDeleteTree(NewDir);
     raise EPortappixUpdateError.CreateFmt(
       'The launcher package does not contain "%s" at the archive root.',
       [LauncherFileName]);
@@ -2177,7 +2183,7 @@ var
   begin
     if TDirectory.Exists(NewDir) then
       try
-        TDirectory.Delete(NewDir, True);
+        SafeDeleteTree(NewDir);
       except
         on E: Exception do
           Log(Format('Unable to remove the temporary update folder "%s": %s',
@@ -2342,7 +2348,7 @@ begin
     {$ENDIF}
 
     try
-      TDirectory.Delete(NewDir, True);
+      SafeDeleteTree(NewDir);
     except
       on E: Exception do
         Log(Format('Unable to remove the temporary update folder "%s": %s',
@@ -2393,7 +2399,7 @@ begin
         // state nobody needs: clean it (best-effort).
         try
           if SameText(Sha256File(LauncherExe).ToLower, PreSwapSha256) then
-            TDirectory.Delete(StagingDir, True);
+            SafeDeleteTree(StagingDir);
         except
         end;
       end;
@@ -2579,7 +2585,7 @@ begin
   // discarded and the new ones stay in place.
   if TDirectory.Exists(CompanionBackupDir) then
     try
-      TDirectory.Delete(CompanionBackupDir, True);
+      SafeDeleteTree(CompanionBackupDir);
     except
       on E: Exception do
         Log(Format('Unable to remove the companion backup directory: %s',
