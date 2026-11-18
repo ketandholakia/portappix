@@ -194,6 +194,12 @@ begin
   for var Character in AValue do
     if (Character < ' ') or CharInSet(Character, InvalidCharacters) then
       Exit(False);
+
+  // Windows silently strips trailing dots and spaces from file and directory
+  // names, so "evil." and "evil " would alias "evil" after creation. Reject
+  // them instead of accepting a second spelling of an existing name.
+  if (AValue[Length(AValue)] = '.') or (AValue[Length(AValue)] = ' ') then
+    Exit(False);
 end;
 
 function TextStartsWith(const AValue, APrefix: string): Boolean;

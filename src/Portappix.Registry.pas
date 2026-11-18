@@ -49,6 +49,10 @@ function NormalizeRegistryPath(const APath: string): string;
 function MergeRegistryFiles(const AFiles: TArray<string>;
   const ADestination: string): Boolean;
 function IsSafeRegistryVendor(const AVendor: string): Boolean;
+/// Registry key names are not file names: "*" and ":" are legal there, and
+/// trailing dots/spaces are legal too. Only the structural characters are
+/// forbidden (backslash, control characters) plus empty names.
+function IsSafeRegistryKeyComponent(const AValue: string): Boolean;
 function ValidateRegistryKeyDepthAndVendor(const AKey: string; out AError: string): Boolean;
 
 implementation
@@ -280,6 +284,16 @@ begin
   Result := True;
 end;
 
+function IsSafeRegistryKeyComponent(const AValue: string): Boolean;
+begin
+  Result := AValue <> '';
+  if not Result then
+    Exit;
+  for var Character in AValue do
+    if (Character = '\') or (Character < ' ') then
+      Exit(False);
+end;
+
 function ValidateRegistryKeyDepthAndVendor(const AKey: string; out AError: string): Boolean;
 var
   RootKey: HKEY;
@@ -317,7 +331,7 @@ begin
     Exit;
   end;
 
-  if not IsSafeFileComponent(Parts[1]) or not IsSafeFileComponent(Parts[2]) then
+  if not IsSafeRegistryKeyComponent(Parts[1]) or not IsSafeRegistryKeyComponent(Parts[2]) then
   begin
     AError := Format('Registry path "%s" contains an invalid vendor or app name.', [AKey]);
     Exit;
@@ -330,7 +344,7 @@ begin
   end;
 
   for Index := 1 to High(Parts) do
-    if (Parts[Index] = '') or not IsSafeFileComponent(Parts[Index]) then
+    if not IsSafeRegistryKeyComponent(Parts[Index]) then
     begin
       AError := Format('Registry path "%s" contains an invalid or empty component.', [AKey]);
       Exit;
