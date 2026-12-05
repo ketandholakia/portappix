@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 import build_recipe  # noqa: E402
 import make_release  # noqa: E402
+import package_guard  # noqa: E402
 
 Passed = 0
 Failed = 0
@@ -101,11 +102,84 @@ def test_release_exclusions() -> None:
               f"release zip keeps {entry}")
 
 
+def test_release_staging_guard() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp)
+        (source / "Launcher.exe").write_bytes(b"release launcher")
+        nested_binary = source / "bin" / "LauncherTestCrash.exe"
+        nested_binary.parent.mkdir()
+        nested_binary.write_bytes(b"not a marked binary")
+        findings = make_release.release_staging_findings(source)
+        check(any("LauncherTestCrash.exe" in finding for finding in findings),
+              "release staging rejects a known test executable in a subdirectory")
+        marked_executable = source / "bin" / "helper.exe"
+        marked_executable.write_bytes(
+            make_release.TESTCRASH_MARKER.encode("utf-16-le"))
+        findings = make_release.release_staging_findings(source)
+        check(any("helper.exe" in finding and "TESTCRASH" in finding
+                  for finding in findings),
+              "release staging scans nested executables for test-build markers")
+        library = source / "plugins" / "support.dll"
+        library.parent.mkdir()
+        library.write_bytes(make_release.TESTUPDATE_MARKER.encode("utf-8"))
+        findings = make_release.release_staging_findings(source)
+        check(any("support.dll" in finding and "TESTUPDATE" in finding
+                  for finding in findings),
+              "release staging scans DLL contents for test-build markers")
+
+    for archive_name, expected in (
+        ("bundled.zip", "nested ZIP"),
+        ("portappix.zip", "legacy archive"),
+    ):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            (source / "Launcher.exe").write_bytes(b"release launcher")
+            (source / "archives").mkdir()
+            (source / "archives" / archive_name).write_bytes(b"archive")
+            findings = make_release.release_staging_findings(source)
+            check(any(expected in finding for finding in findings),
+                  f"release staging rejects {archive_name}")
+
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp)
+        (source / "portappix.zip").mkdir()
+        findings = make_release.release_staging_findings(source)
+        check(any("legacy archive" in finding for finding in findings),
+              "release staging rejects a directory using the legacy archive name")
+
+
+def test_package_guard_archive_rules_and_streaming() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        nested = root / "nested.zip"
+        build_zip(nested, [
+            "lib/vendor.zip", "archives/portappix.zip", "portappix.zip/",
+        ])
+        findings = package_guard.check_archive(nested)
+        check(any(f.rule == "NESTED_ARCHIVE" for f in findings),
+              "package guard rejects nested ZIP entries")
+        check(any(f.rule == "LEGACY_ARCHIVE" for f in findings),
+              "package guard rejects the legacy portappix.zip entry")
+
+        marker = package_guard.TEST_BUILD_MARKERS[0].encode("utf-8")
+        boundary = 11 * package_guard.SCAN_CHUNK_SIZE
+        marker_start = boundary - len(marker) // 2
+        payload = b"x" * marker_start + marker + b"y" * 32
+        large_archive = root / "large-marker.zip"
+        build_zip(large_archive, ["bin/launcher.dll"], payload)
+        findings = package_guard.check_archive(large_archive)
+        check(any(f.entry == "bin/launcher.dll" and
+                  f.rule == "TEST_BUILD_MARKER" for f in findings),
+              "package guard finds a test marker past 10 MB across a stream chunk boundary")
+
+
 def main() -> int:
     print("Portappix packaging/extraction tests")
     print("------------------------------------")
     test_safe_extract()
     test_release_exclusions()
+    test_release_staging_guard()
+    test_package_guard_archive_rules_and_streaming()
     print()
     print(f"Result: {Passed} passed, {Failed} failed")
     return 1 if Failed else 0

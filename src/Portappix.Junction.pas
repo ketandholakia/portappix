@@ -88,6 +88,8 @@ function GetJunctionTarget(const AJunctionPath: string): string;
 function InspectPath(const APath: string): TPortappixPathInspection;
 function ParseReparseBuffer(const AData: TBytes; const APath: string;
   var AInspection: TPortappixPathInspection): Boolean;
+function ResolvePhysicalPath(const APath: string; out AResolvedPath,
+  AErrorMessage: string): Boolean;
 function CreateJunction(const AJunctionPath, ATargetPath: string): Boolean;
 function DeleteJunction(const AJunctionPath: string): Boolean;
 /// Recursively deletes ADir without ever following a reparse point: junctions
@@ -115,6 +117,10 @@ type
     PathBuffer: array[0..0] of WCHAR;
   end;
   PReparseDataBufferPriv = ^TReparseDataBufferPriv;
+
+function GetFinalPathNameByHandlePortappix(AHandle: THandle;
+  AFilePath: PWideChar; AFilePathLength, AFlags: DWORD): DWORD; stdcall;
+  external 'kernel32.dll' name 'GetFinalPathNameByHandleW';
 
 function IsReparsePoint(const APath: string): Boolean;
 var
@@ -363,6 +369,111 @@ begin
   end;
 end;
 
+function ResolvePhysicalPath(const APath: string; out AResolvedPath,
+  AErrorMessage: string): Boolean;
+var
+  Candidate: string;
+  MissingSuffix: string;
+  ParentPath: string;
+  FinalPath: string;
+  Buffer: string;
+  CharacterCount: DWORD;
+  Attributes: DWORD;
+  LastError: DWORD;
+  Handle: THandle;
+  Info: TByHandleFileInformation;
+begin
+  Result := False;
+  AResolvedPath := '';
+  AErrorMessage := '';
+  if APath.Trim = '' then
+  begin
+    AErrorMessage := 'the path is empty';
+    Exit;
+  end;
+
+  Candidate := TPath.GetFullPath(APath);
+  MissingSuffix := '';
+  while Candidate <> '' do
+  begin
+    Handle := CreateFile(PChar(Candidate), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if Handle <> INVALID_HANDLE_VALUE then
+    begin
+      try
+        if not GetFileInformationByHandle(Handle, Info) then
+        begin
+          LastError := GetLastError;
+          AErrorMessage := Format('unable to inspect "%s" (error %u: %s)',
+            [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+          Exit;
+        end;
+        Attributes := Info.dwFileAttributes;
+        if (Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        begin
+          AErrorMessage := Format('existing ancestor "%s" is not a directory.',
+            [Candidate]);
+          Exit;
+        end;
+
+        SetLength(Buffer, 32768);
+        CharacterCount := GetFinalPathNameByHandlePortappix(Handle,
+          PWideChar(Buffer), Length(Buffer), 0);
+        if (CharacterCount = 0) or (CharacterCount >= DWORD(Length(Buffer))) then
+        begin
+          LastError := GetLastError;
+          if LastError = ERROR_SUCCESS then
+            AErrorMessage := Format('the resolved path for "%s" is too long.',
+              [Candidate])
+          else
+            AErrorMessage := Format('unable to resolve "%s" (error %u: %s)',
+              [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+          Exit;
+        end;
+        SetLength(Buffer, CharacterCount);
+        FinalPath := Buffer;
+        if SameText(Copy(FinalPath, 1, 8), '\\?\UNC\') then
+          FinalPath := '\\' + Copy(FinalPath, 9, MaxInt)
+        else if SameText(Copy(FinalPath, 1, 4), '\\?\') then
+          Delete(FinalPath, 1, 4);
+
+        if MissingSuffix <> '' then
+          FinalPath := TPath.Combine(FinalPath, MissingSuffix);
+        AResolvedPath := TPath.GetFullPath(FinalPath);
+        Result := True;
+        Exit;
+      finally
+        CloseHandle(Handle);
+      end;
+    end;
+
+    LastError := GetLastError;
+    if (LastError <> ERROR_FILE_NOT_FOUND) and (LastError <> ERROR_PATH_NOT_FOUND) then
+    begin
+      AErrorMessage := Format('unable to open existing ancestor "%s" (error %u: %s)',
+        [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+      Exit;
+    end;
+
+    ParentPath := TPath.GetDirectoryName(Candidate);
+    if (ParentPath = '') or SameText(ParentPath, Candidate) then
+    begin
+      AErrorMessage := Format('no existing directory ancestor could be resolved for "%s".',
+        [APath]);
+      Exit;
+    end;
+    if MissingSuffix = '' then
+      MissingSuffix := TPath.GetFileName(Candidate)
+    else
+      MissingSuffix := TPath.Combine(TPath.GetFileName(Candidate), MissingSuffix);
+    Candidate := ParentPath;
+  end;
+
+  AErrorMessage := Format('no existing directory ancestor could be resolved for "%s".',
+    [APath]);
+end;
+
 function CreateJunction(const AJunctionPath, ATargetPath: string): Boolean;
 var
   Handle: THandle;
@@ -461,6 +572,7 @@ end;
 procedure SafeDeleteTree(const ADir: string);
 var
   Attributes: DWORD;
+  LastError: DWORD;
   SearchRec: TSearchRec;
   Children: TStringList;
   ChildPath: string;
@@ -470,7 +582,14 @@ begin
 
   Attributes := GetFileAttributes(PChar(ADir));
   if Attributes = INVALID_FILE_ATTRIBUTES then
-    Exit; // already gone: deletion is idempotent
+  begin
+    LastError := GetLastError;
+    if (LastError = ERROR_FILE_NOT_FOUND) or (LastError = ERROR_PATH_NOT_FOUND) then
+      Exit;
+    raise EPortappixJunctionError.CreateFmt(
+      'Unable to inspect path "%s" before deleting it (error %u: %s).',
+      [ADir, LastError, SysErrorMessage(Integer(LastError))]);
+  end;
 
   if (Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
   begin
@@ -519,7 +638,14 @@ begin
 
   Attributes := GetFileAttributes(PChar(ADir));
   if Attributes = INVALID_FILE_ATTRIBUTES then
-    Exit;
+  begin
+    LastError := GetLastError;
+    if (LastError = ERROR_FILE_NOT_FOUND) or (LastError = ERROR_PATH_NOT_FOUND) then
+      Exit;
+    raise EPortappixJunctionError.CreateFmt(
+      'Unable to inspect path "%s" after deleting its children (error %u: %s).',
+      [ADir, LastError, SysErrorMessage(Integer(LastError))]);
+  end;
   if not DeletePathShallow(ADir, Attributes) then
     raise EPortappixJunctionError.CreateFmt('Unable to delete the directory "%s": %s',
       [ADir, SysErrorMessage(Integer(GetLastError))]);

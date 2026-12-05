@@ -51,36 +51,66 @@ DEV_CATALOG_FLAG = "AllowUnsignedCatalogs"
 
 
 def launcher_forbidden_material(launcher_path: Path) -> list[str]:
-    """Fail-closed inspection of the staged launcher executable.
+    """Fail-closed inspection of a staged executable or library.
 
-    Returns human-readable problems; an empty list means the launcher can be
+    Returns human-readable problems; an empty list means the binary can be
     packaged. Never modifies the file. Fails closed when the file cannot be
     read, is empty, or the inspection itself raises.
     """
     try:
-        data = launcher_path.read_bytes()
+        with launcher_path.open("rb") as stream:
+            overlap = b""
+            overlap_size = max(
+                len(pattern) for _, pattern in FORBIDDEN_BINARY_MARKER_PATTERNS
+            ) - 1
+            found: set[bytes] = set()
+            saw_data = False
+            while True:
+                chunk = stream.read(SCAN_CHUNK_SIZE)
+                if not chunk:
+                    break
+                saw_data = True
+                data = overlap + chunk
+                found.update(pattern for _, pattern in FORBIDDEN_BINARY_MARKER_PATTERNS
+                             if pattern in data)
+                if len(found) == len(FORBIDDEN_BINARY_MARKER_PATTERNS):
+                    break
+                overlap = data[-overlap_size:] if overlap_size else b""
     except OSError as exc:
-        return [f"could not read the staged launcher: {exc}"]
-    if not data:
-        return ["the staged launcher is empty"]
+        return [f"could not read staged binary {launcher_path.name}: {exc}"]
+    if not saw_data:
+        return [f"staged binary {launcher_path.name} is empty"]
     findings = []
-    for needle in (
-        TESTCRASH_MARKER,
-        TESTUPDATE_MARKER,
-        TESTINJECT_MARKER,
-        CRASH_ENV_VAR,
-        INSECURE_RELEASE_URLS_SWITCH,
-        DEV_CATALOG_FLAG,
-    ):
-        for encoding in ("utf-16-le", "utf-8"):
-            encoded = needle.encode(encoding)
-            if encoded in data:
-                findings.append(
-                    f"staged launcher contains {needle} "
-                    f"({encoding} byte pattern); it looks like a "
-                    f"test-mode binary"
-                )
-                break
+    for marker, encoded in FORBIDDEN_BINARY_MARKER_PATTERNS:
+        if encoded in found:
+            findings.append(
+                f"staged binary {launcher_path.name} contains {marker}; "
+                "it looks like a test-mode binary"
+            )
+    return findings
+
+
+def release_staging_findings(source: Path) -> list[str]:
+    """Reject test binaries and nested/legacy archives anywhere in staging."""
+    findings: list[str] = []
+    for path in sorted(source.rglob("*")):
+        rel_posix = path.relative_to(source).as_posix()
+        basename = path.name.lower()
+        if basename == "portappix.zip":
+            findings.append(f"legacy archive filename is forbidden: {rel_posix}")
+        elif path.is_file() and path.suffix.lower() == ".zip":
+            findings.append(f"nested ZIP archive is forbidden: {rel_posix}")
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in {".exe", ".dll"}:
+            continue
+        if KNOWN_TEST_BINARY_RE.fullmatch(path.name):
+            findings.append(f"known test-build binary is forbidden: {rel_posix}")
+            continue
+        findings.extend(
+            f"{rel_posix}: {problem}"
+            for problem in launcher_forbidden_material(path)
+        )
     return findings
 
 # Developer/IDE directories and files that must never enter a release zip.
@@ -92,6 +122,23 @@ DEV_DIR_COMPONENTS = {"__pycache__", "__history", ".vs", ".commandcode", ".zwork
 DEV_FILE_SUFFIXES = (".dproj.local", ".identcache", ".local", ".stat", ".dcu")
 DEV_FILE_BASENAMES = {".ds_store", "thumbs.db"}
 DEV_TOP_LEVEL_DIRS = {"tests", "docs"}
+FORBIDDEN_BINARY_MARKERS = (
+    TESTCRASH_MARKER,
+    TESTUPDATE_MARKER,
+    TESTINJECT_MARKER,
+    CRASH_ENV_VAR,
+    INSECURE_RELEASE_URLS_SWITCH,
+    DEV_CATALOG_FLAG,
+)
+FORBIDDEN_BINARY_MARKER_PATTERNS = tuple(
+    (marker, marker.encode(encoding))
+    for marker in FORBIDDEN_BINARY_MARKERS
+    for encoding in ("utf-16-le", "utf-8")
+)
+KNOWN_TEST_BINARY_RE = re.compile(
+    r"^(?:launchertestcrash.*|portappixtests.*)\.exe$", re.IGNORECASE
+)
+SCAN_CHUNK_SIZE = 1024 * 1024
 
 
 def is_excluded_source_path(rel_posix: str, include_dev_dirs: bool) -> bool:
@@ -141,23 +188,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: staging folder must contain Launcher.exe at its root: {source}")
         return 1
 
-    # Phase 4A staging guard: inspect the ACTUAL staged release artifact
-    # (not a development binary) for test-mode crash-injection material
-    # before anything is packaged. Fails closed on missing, unreadable or
-    # empty files and on inspection errors. Runs before the package guard so
-    # a test-mode launcher never produces a zip to begin with, and it does
-    # not weaken the existing package guard in any way.
-    guard_errors = launcher_forbidden_material(source / "Launcher.exe")
+    # Inspect every staged executable/library and reject nested archives
+    # before packaging; checking only the root launcher misses recursively
+    # included test artifacts.
+    guard_errors = release_staging_findings(source)
     if guard_errors:
-        print("ERROR: staged Launcher.exe failed the test-crash isolation "
-              "check and must NOT be packaged or published:")
+        print("ERROR: release staging contains forbidden material and must "
+              "NOT be packaged or published:")
         for problem in guard_errors:
             print(f"  - {problem}")
-        print("Rebuild the release launcher without "
-              "-DPORTAPPIX_TESTCRASH / -DPORTAPPIX_TESTUPDATE or remove the test "
-              "artifact from the staging folder.")
+        print("Remove nested archives and test artifacts, and rebuild all "
+              "staged binaries without test-only defines.")
         return 1
-    print("Test isolation guard: OK (staged Launcher.exe contains no "
+    print("Test isolation guard: OK (staged executables/libraries contain no "
           f"{TESTCRASH_MARKER} / {TESTUPDATE_MARKER} / {CRASH_ENV_VAR} / "
           f"{INSECURE_RELEASE_URLS_SWITCH} / {DEV_CATALOG_FLAG} bytes)")
 

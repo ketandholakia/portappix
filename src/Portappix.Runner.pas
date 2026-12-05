@@ -110,6 +110,7 @@ type
       const AHostPath, ATargetPath: string);
     procedure DeleteHostKeysJournaled(const ATx: IPortappixTransaction);
     procedure CleanupTransaction(const ATx: IPortappixTransaction);
+    procedure ValidateJunctionHostForMutation(const AHostPath: string);
   public
     constructor Create(const AManifestPath: string; const ARootPath: string = '');
       overload;
@@ -635,6 +636,22 @@ begin
     ForceDirectories(Pair.Value);
 end;
 
+procedure TPortableAppRunner.ValidateJunctionHostForMutation(
+  const AHostPath: string);
+var
+  Policy: TPolicyResult;
+begin
+  Policy := TPolicyResult.Create;
+  try
+    if not TPortappixPolicy.ValidateJunctionHost(AHostPath, Policy) then
+      raise EPortappixPolicyError.CreateFmt(
+        'Junction host "%s" failed policy validation before mutation.%s%s',
+        [AHostPath, sLineBreak, Policy.Summary]);
+  finally
+    Policy.Free;
+  end;
+end;
+
 procedure TPortableAppRunner.PrepareJunctionHost(
   const ATx: IPortappixTransaction; const AHostPath, ATargetPath: string);
 var
@@ -643,6 +660,7 @@ var
   Index: Integer;
   Inspection: TPortappixPathInspection;
 begin
+  ValidateJunctionHostForMutation(AHostPath);
   BackupPath := HostJunctionBackupPath(AHostPath);
 
   if FHostPathOps.PathExists(BackupPath) then
@@ -782,6 +800,7 @@ var
   Inspection: TPortappixPathInspection;
   ExpectedOriginal: string;
 begin
+  ValidateJunctionHostForMutation(AHostPath);
   ForceDirectories(TPath.GetDirectoryName(AHostPath));
   ForceDirectories(ATargetPath);
 

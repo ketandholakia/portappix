@@ -186,6 +186,26 @@ begin
   end;
 end;
 
+function RollbackTestKey(const AInstallationRoot: string): TBytes;
+begin
+{$IFDEF PORTAPPIX_TESTCRASH}
+  Result := GetRollbackKey;
+{$ELSE}
+  Result := GetInstallationRollbackKey(AInstallationRoot);
+{$ENDIF}
+end;
+
+{$IFNDEF PORTAPPIX_TESTCRASH}
+procedure CleanupRollbackTestKeys(const ATestRoot: string);
+var
+  KeyPath: string;
+begin
+  for KeyPath in TDirectory.GetFiles(ATestRoot, 'rollback_key.bin',
+    TSearchOption.soAllDirectories) do
+    TFile.Delete(KeyPath);
+end;
+{$ENDIF}
+
 function MakeTempRoot: string;
 begin
   Result := TPath.Combine(TPath.GetTempPath, 'portappix-tests-' +
@@ -688,6 +708,85 @@ begin
       TFile.Delete(SigFile);
     if TFile.Exists(CatalogFile) then
       TFile.Delete(CatalogFile);
+  end;
+end;
+
+procedure TestJunctionAncestorPolicy(const ARoot: string);
+var
+  AppData, TestName, AllowedRoot, JunctionPath, HostPath, TargetPath: string;
+  AppDir, ManifestPath, EscapedHostPath: string;
+  Guid: TGUID;
+  Policy: TPolicyResult;
+  Runner: TPortableAppRunner;
+  Rejected: Boolean;
+begin
+  AppData := GetEnvironmentVariable('APPDATA');
+  if AppData = '' then
+  begin
+    Check(False, 'Junction ancestor policy: APPDATA is required for this test');
+    Exit;
+  end;
+  if CreateGUID(Guid) <> 0 then
+  begin
+    Check(False, 'Junction ancestor policy: unable to create a unique fixture name');
+    Exit;
+  end;
+
+  TestName := 'PortappixAncestorTest-' +
+    GUIDToString(Guid).Replace('{', '').Replace('}', '');
+  AllowedRoot := TPath.Combine(AppData, TestName);
+  JunctionPath := TPath.Combine(AllowedRoot, 'redirect');
+  HostPath := TPath.Combine(JunctionPath, 'host');
+  TargetPath := TPath.Combine(TPath.Combine(AppData, 'Microsoft'), TestName);
+  AppDir := TPath.Combine(TPath.Combine(ARoot, 'Apps'), 'ancestorcheck');
+  ManifestPath := TPath.Combine(AppDir, 'app.json');
+  ForceDirectories(AllowedRoot);
+  ForceDirectories(TargetPath);
+  ForceDirectories(AppDir);
+
+  if not CreateJunction(JunctionPath, TargetPath) then
+  begin
+    Check(False, 'Junction ancestor policy: fixture junction could not be created');
+    SafeDeleteTree(AllowedRoot);
+    SafeDeleteTree(TargetPath);
+    Exit;
+  end;
+
+  try
+    Policy := TPolicyResult.Create;
+    try
+      Check(not TPortappixPolicy.ValidateJunctionHost(HostPath, Policy),
+        'Junction ancestor policy: a redirect into APPDATA\\Microsoft is denied');
+    finally
+      Policy.Free;
+    end;
+
+    EscapedHostPath := HostPath.Replace('\', '\\');
+    TFile.WriteAllText(ManifestPath,
+      '{"schema":1,"id":"ancestorcheck","name":"ancestorcheck",' +
+      '"exe":"missing.exe","junctions":{"' + EscapedHostPath +
+      '":"{data}\\target"}}', TEncoding.UTF8);
+    Runner := TPortableAppRunner.Create(ManifestPath, ARoot);
+    try
+      Rejected := False;
+      try
+        Runner.Run;
+      except
+        on E: EPortappixPolicyError do
+          Rejected := True;
+      end;
+      Check(Rejected,
+        'Junction ancestor policy: Runner rejects a redirected host before mutation');
+      Check(not TDirectory.Exists(HostPath),
+        'Junction ancestor policy: redirected host leaf was not created');
+    finally
+      Runner.Free;
+    end;
+  finally
+    if IsReparsePoint(JunctionPath) then
+      DeleteJunction(JunctionPath);
+    SafeDeleteTree(AllowedRoot);
+    SafeDeleteTree(TargetPath);
   end;
 end;
 
@@ -5252,7 +5351,42 @@ end;
 procedure TestSafeDeleteTree(const ARoot: string);
 var
   Tree, Canary, Nested, LinkPath: string;
+  MissingPath, InvalidPath, AccessDeniedPath: string;
+  FailedLoudly: Boolean;
+  WinError, AclResult, RestoreResult: DWORD;
+  AccessHandle: THandle;
+
+  function ExecuteIcacls(const AArguments: string): DWORD;
+  var
+    StartupInfo: TStartupInfo;
+    ProcessInfo: TProcessInformation;
+    CommandLine: string;
+    IcaPath: string;
+  begin
+    IcaPath := TPath.Combine(GetEnvironmentVariable('WINDIR'),
+      'System32\icacls.exe');
+    CommandLine := Format('"%s" %s', [IcaPath, AArguments]);
+    FillChar(StartupInfo, SizeOf(StartupInfo), 0);
+    StartupInfo.cb := SizeOf(StartupInfo);
+    FillChar(ProcessInfo, SizeOf(ProcessInfo), 0);
+    if not CreateProcess(nil, PChar(CommandLine), nil, nil, False,
+      CREATE_NO_WINDOW, nil, nil, StartupInfo, ProcessInfo) then
+      Exit(DWORD(-1));
+    try
+      if WaitForSingleObject(ProcessInfo.hProcess, INFINITE) <> WAIT_OBJECT_0 then
+        Exit(DWORD(-1));
+      if not GetExitCodeProcess(ProcessInfo.hProcess, Result) then
+        Exit(DWORD(-1));
+    finally
+      CloseHandle(ProcessInfo.hThread);
+      CloseHandle(ProcessInfo.hProcess);
+    end;
+  end;
 begin
+  MissingPath := TPath.Combine(ARoot, 'safedelete-missing');
+  SafeDeleteTree(MissingPath);
+  Check(True, 'SafeDeleteTree treats a missing path as an idempotent success');
+
   Tree := TPath.Combine(ARoot, 'safedelete-tree');
   Canary := TPath.Combine(ARoot, 'safedelete-canary');
   Nested := TPath.Combine(Tree, 'nested');
@@ -5282,6 +5416,71 @@ begin
 
   SafeDeleteTree(Tree);
   Check(not TDirectory.Exists(Tree), 'SafeDeleteTree is idempotent for a missing path');
+
+  AccessDeniedPath := TPath.Combine(ARoot, 'safedelete-access-denied');
+  ForceDirectories(AccessDeniedPath);
+  AclResult := ExecuteIcacls(Format('"%s" /deny "*S-1-1-0:(F)"',
+    [AccessDeniedPath]));
+  if AclResult = 0 then
+  begin
+    AccessHandle := CreateFile(PChar(AccessDeniedPath), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if AccessHandle = INVALID_HANDLE_VALUE then
+      WinError := GetLastError
+    else
+    begin
+      CloseHandle(AccessHandle);
+      WinError := ERROR_SUCCESS;
+    end;
+    if WinError = ERROR_ACCESS_DENIED then
+    begin
+      FailedLoudly := False;
+      try
+        SafeDeleteTree(AccessDeniedPath);
+      except
+        on E: EPortappixJunctionError do
+          FailedLoudly := True;
+      end;
+      Check(FailedLoudly,
+        'SafeDeleteTree raises on an ACL-restricted ERROR_ACCESS_DENIED path');
+    end
+    else
+      Check(False, 'SafeDeleteTree: ACL fixture did not produce ERROR_ACCESS_DENIED');
+
+    RestoreResult := ExecuteIcacls(Format('"%s" /remove:d "*S-1-1-0"',
+      [AccessDeniedPath]));
+    if RestoreResult <> 0 then
+      RestoreResult := ExecuteIcacls(Format('"%s" /reset',
+        [AccessDeniedPath]));
+    Check(RestoreResult = 0,
+      'SafeDeleteTree: ACL fixture permissions were restored');
+  end
+  else
+    Check(False, 'SafeDeleteTree: unable to apply the ACL access-denied fixture');
+
+  InvalidPath := TPath.Combine(ARoot, 'invalid*path');
+  if GetFileAttributes(PChar(InvalidPath)) = INVALID_FILE_ATTRIBUTES then
+  begin
+    WinError := GetLastError;
+    if (WinError <> ERROR_FILE_NOT_FOUND) and
+       (WinError <> ERROR_PATH_NOT_FOUND) then
+    begin
+      FailedLoudly := False;
+      try
+        SafeDeleteTree(InvalidPath);
+      except
+        on E: EPortappixJunctionError do
+          FailedLoudly := ContainsText(E.Message, 'Unable to inspect path');
+      end;
+      Check(FailedLoudly,
+        'SafeDeleteTree raises on a non-missing Win32 path error');
+    end
+    else
+      Check(True, 'SafeDeleteTree: invalid-path error fixture unavailable');
+  end
+  else
+    Check(True, 'SafeDeleteTree: invalid-path error fixture unexpectedly resolved');
 end;
 
 procedure TestStripArchivePrefixContainment(const ARoot: string);
@@ -5735,8 +5934,10 @@ procedure TestOldLauncherRecordAuth(const ARoot: string);var
   OldContent, NewContent, OldHash, RecordJson, Err, RecordedHmac: string;
   OldSize: Int64;
   StampJson: TJSONObject;
-  Key2: TBytes;
+  Key2, RecordKey: TBytes;
   ForeignRecordedAt: string;
+  Schema1Allowed: Boolean;
+  HmacValue: TJSONValue;
 begin
   CacheDir := TPath.Combine(ARoot, 'recordauth-root');
   ForceDirectories(TPath.Combine(CacheDir, 'Cache'));
@@ -5759,23 +5960,58 @@ begin
   Manager := TPortappixUpdateManager.Create(CacheDir);
   try
     // 1. A schema-1 record (no HMAC) is the migration input: it verifies and
-    //    is re-stamped to an authenticated schema-2 record.
+    //    is re-stamped to an authenticated schema-2 record, unless this
+    //    machine already established the migration gate with a legacy key.
+    Schema1Allowed := not InstallationKeyBlobExists(CacheDir);
     WriteTextFile(RecordFile, Format('{"schema":1,"sha256":"%s","size":%d,"version":"0.0.0"}',
       [OldHash, OldSize]));
-    Check(Manager.VerifyOldLauncher(Err),
-      'RecordAuth: schema-1 record verifies as the migration input');
-    RecordJson := TFile.ReadAllText(RecordFile, TEncoding.UTF8);
-    StampJson := TJSONObject.ParseJSONValue(RecordJson) as TJSONObject;
-    try
-      Check((StampJson.FindValue('schema') as TJSONNumber).AsInt = 2,
-        'RecordAuth: verified schema-1 record re-stamped to schema 2');
-      Check((StampJson.FindValue('hmac') <> nil) and
-        (Length(StampJson.FindValue('hmac').Value) = 64),
-        'RecordAuth: re-stamped record carries an HMAC');
-      RecordedHmac := StampJson.FindValue('hmac').Value;
-    finally
-      StampJson.Free;
+    if Schema1Allowed then
+    begin
+      Check(Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-1 record verifies as the migration input');
+      RecordJson := TFile.ReadAllText(RecordFile, TEncoding.UTF8);
+      StampJson := TJSONObject.ParseJSONValue(RecordJson) as TJSONObject;
+      if StampJson = nil then
+      begin
+        Check(False, 'RecordAuth: migrated record remains valid JSON');
+        Exit;
+      end;
+      try
+        Check((StampJson.FindValue('schema') is TJSONNumber) and
+          (TJSONNumber(StampJson.FindValue('schema')).AsInt = 2),
+          'RecordAuth: verified schema-1 record re-stamped to schema 2');
+        HmacValue := StampJson.FindValue('hmac');
+        Check((HmacValue <> nil) and (Length(HmacValue.Value) = 64),
+          'RecordAuth: re-stamped record carries an HMAC');
+        if HmacValue = nil then
+        begin
+          RecordedHmac := '';
+          RecordJson := '';
+        end
+        else
+          RecordedHmac := HmacValue.Value;
+      finally
+        StampJson.Free;
+      end;
+    end
+    else
+    begin
+      Check(not Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-1 record is refused after prior authentication');
+      RecordKey := GetInstallationRollbackKey(CacheDir);
+      ForeignRecordedAt := DateToISO8601(Now);
+      RecordedHmac := ComputeRecordHmac(RecordKey, OldHash, OldSize,
+        '0.0.0', ForeignRecordedAt);
+      RecordJson := Format(
+        '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0",' +
+        '"recordedAt":"%s","hmac":"%s"}',
+        [OldHash, OldSize, ForeignRecordedAt, RecordedHmac]);
+      WriteTextFile(RecordFile, RecordJson);
+      Check(Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-2 record verifies when schema-1 migration is closed');
     end;
+    if RecordJson = '' then
+      Exit;
 
     // 2. Tampering any protected field while keeping the HMAC is refused.
     WriteTextFile(RecordFile, Format('{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","hmac":"%s"}',
@@ -5799,13 +6035,8 @@ begin
       'RecordAuth: missing HMAC is reported');
 
     // 4. An HMAC computed with a different key is refused.
-    {$IFDEF PORTAPPIX_TESTCRASH}
-    PortappixRecordKeyPathOverride := TPath.Combine(ARoot, 'recordauth2', 'rollback_key.bin');
-    Key2 := GetRollbackKey;
-    PortappixRecordKeyPathOverride := TPath.Combine(ARoot, 'recordauth-migrate', 'rollback_key.bin');
-    {$ELSE}
-    Key2 := nil;
-    {$ENDIF}
+    SetLength(Key2, 32);
+    FillChar(Key2[0], Length(Key2), $A5);
     ForeignRecordedAt := DateToISO8601(Now);
     WriteTextFile(RecordFile, Format('{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, ForeignRecordedAt,
@@ -5976,7 +6207,7 @@ begin
     WriteTextFile(RecordFile, Format(
       '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, RecordedAt,
-       ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecordedAt)]));
+       ComputeRecordHmac(RollbackTestKey(RootDir), OldHash, OldSize, '0.0.0', RecordedAt)]));
     Check(Manager.VerifyOldLauncher(Err),
       'Concurrent: authenticated baseline record verifies');
 
@@ -6628,14 +6859,24 @@ begin
       JsonObj := TJSONObject.ParseJSONValue(JsonText) as TJSONObject;
       try
         Check(JsonObj <> nil, 'old_launcher.json is valid JSON');
-        Check((JsonObj.FindValue('schema') as TJSONNumber).AsInt = 2,
-          'old_launcher.json schema is 2 (authenticated record)');
-        Check((JsonObj.FindValue('hmac') <> nil) and
-          (Length(JsonObj.FindValue('hmac').Value) = 64),
-          'old_launcher.json carries an HMAC');
-        Check(SameText(JsonObj.FindValue('sha256').Value, OldHash), 'old_launcher.json records correct SHA-256');
-        Check((JsonObj.FindValue('size') as TJSONNumber).AsInt64 = OldSize, 'old_launcher.json records correct size');
-        Check(JsonObj.FindValue('version').Value = '0.0.0', 'old_launcher.json records previous version');
+        if JsonObj <> nil then
+        begin
+          Check((JsonObj.FindValue('schema') is TJSONNumber) and
+            (TJSONNumber(JsonObj.FindValue('schema')).AsInt = 2),
+            'old_launcher.json schema is 2 (authenticated record)');
+          Check((JsonObj.FindValue('hmac') <> nil) and
+            (Length(JsonObj.FindValue('hmac').Value) = 64),
+            'old_launcher.json carries an HMAC');
+          Check((JsonObj.FindValue('sha256') <> nil) and
+            SameText(JsonObj.FindValue('sha256').Value, OldHash),
+            'old_launcher.json records correct SHA-256');
+          Check((JsonObj.FindValue('size') is TJSONNumber) and
+            (TJSONNumber(JsonObj.FindValue('size')).AsInt64 = OldSize),
+            'old_launcher.json records correct size');
+          Check((JsonObj.FindValue('version') <> nil) and
+            (JsonObj.FindValue('version').Value = '0.0.0'),
+            'old_launcher.json records previous version');
+        end;
       finally
         JsonObj.Free;
       end;
@@ -6789,7 +7030,7 @@ begin
       WriteTextFile(RecordFile, Format(
         '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
         [OldHash, OldSize, RecTime,
-         ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecTime)]));
+         ComputeRecordHmac(RollbackTestKey(ARoot), OldHash, OldSize, '0.0.0', RecTime)]));
       Check(Manager.VerifyOldLauncher(Err),
         'VerifyOldLauncher succeeds with authenticated schema-2 record (Err: ' + Err + ')');
       TFile.WriteAllText(OldLauncherExe, OldContent, TEncoding.ASCII);
@@ -6802,7 +7043,7 @@ begin
       WriteTextFile(RecordFile, Format(
         '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
         [OldHash, OldSize, RecTime,
-         ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecTime)]));
+         ComputeRecordHmac(RollbackTestKey(ARoot), OldHash, OldSize, '0.0.0', RecTime)]));
       Check(Manager.VerifyOldLauncher(Err),
         'VerifyOldLauncher succeeds with restored valid record (Err: ' + Err + ')');
       Check(Manager.RollbackToOldLauncher(False), 'Rollback with valid record reports success');
@@ -6840,10 +7081,16 @@ begin
         JsonObj := TJSONObject.ParseJSONValue(JsonText) as TJSONObject;
         try
           Check(JsonObj <> nil, 'Rotated old_launcher.json is valid');
-          Check(SameText(JsonObj.FindValue('sha256').Value, Sha256File(OldLauncherExe).ToLower),
-            'Rotated old_launcher.json records v2 SHA-256');
-          Check(JsonObj.FindValue('version').Value = '1.1.0',
-            'Rotated old_launcher.json records version 1.1.0');
+          if JsonObj <> nil then
+          begin
+            Check((JsonObj.FindValue('sha256') <> nil) and
+              SameText(JsonObj.FindValue('sha256').Value,
+                Sha256File(OldLauncherExe).ToLower),
+              'Rotated old_launcher.json records v2 SHA-256');
+            Check((JsonObj.FindValue('version') <> nil) and
+              (JsonObj.FindValue('version').Value = '1.1.0'),
+              'Rotated old_launcher.json records version 1.1.0');
+          end;
         finally
           JsonObj.Free;
         end;
@@ -7448,7 +7695,7 @@ begin
     WriteTextFile(RecordFile, Format(
       '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, RecordedAt,
-       ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecordedAt)]));
+       ComputeRecordHmac(RollbackTestKey(RootDir), OldHash, OldSize, '0.0.0', RecordedAt)]));
     Check(Manager.VerifyOldLauncher(Err),
       'R10: authenticated baseline record verifies');
 
@@ -8436,6 +8683,7 @@ begin
     TestTokenExpansion;
     TestManifestParsing(Root);
     TestPolicy;
+    TestJunctionAncestorPolicy(Root);
     TestFileAndRegistryComponents;
     TestCatalog(Root);
     TestCatalogFreshnessAndCaps;
@@ -8527,6 +8775,9 @@ begin
     TestCrashPointNoOpWithEmpty;
 {$ENDIF}
   finally
+{$IFNDEF PORTAPPIX_TESTCRASH}
+    CleanupRollbackTestKeys(Root);
+{$ENDIF}
     try
       TDirectory.Delete(Root, True);
     except

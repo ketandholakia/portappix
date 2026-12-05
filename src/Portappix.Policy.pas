@@ -11,7 +11,8 @@ uses
   System.Generics.Collections,
   Portappix.Common,
   Portappix.Manifest,
-  Portappix.Registry;
+  Portappix.Registry,
+  Portappix.Junction;
 
 type
   TPolicyResult = class
@@ -125,16 +126,93 @@ begin
     Result := '';
 end;
 
-class function TPortappixPolicy.ValidateJunctionHost(const AHostPath: string;
+function ValidateJunctionHostLocation(const APath, AReportedPath: string;
   const AResult: TPolicyResult): Boolean;
 var
-  Expanded: string;
   AppData: string;
   LocalAppData: string;
   ProgramData: string;
   Profile: string;
   UnderProfile: Boolean;
   Relative: string;
+begin
+  Result := False;
+  AppData := TrimTrailingPathDelimiter(GetEnvironmentVariable('APPDATA'));
+  LocalAppData := TrimTrailingPathDelimiter(GetEnvironmentVariable('LOCALAPPDATA'));
+  ProgramData := TrimTrailingPathDelimiter(GetEnvironmentVariable('PROGRAMDATA'));
+  Profile := TrimTrailingPathDelimiter(GetEnvironmentVariable('USERPROFILE'));
+
+  for var Component in APath.Split(['\']) do
+    for var DeniedComponent in DeniedPathComponents do
+      if SameText(Component, DeniedComponent) then
+      begin
+        AResult.AddError(Format(
+          'Junction host path "%s" is in a protected system or user folder.',
+          [AReportedPath]));
+        Exit;
+      end;
+
+  if ((AppData <> '') and IsPathUnder(APath, AppData + '\Microsoft')) or
+     ((LocalAppData <> '') and IsPathUnder(APath, LocalAppData + '\Microsoft')) then
+  begin
+    AResult.AddError(Format('Junction host path "%s" is in a protected system folder.',
+      [AReportedPath]));
+    Exit;
+  end;
+
+  if ProgramData <> '' then
+    for var Subtree in SensitiveProgramDataSubtrees do
+      if IsPathUnder(APath, ProgramData + '\' + Subtree) then
+      begin
+        AResult.AddError(Format(
+          'Junction host path "%s" is in the operating-system subtree "%s".',
+          [AReportedPath, Subtree]));
+        Exit;
+      end;
+
+  if (AppData <> '') and IsPathUnder(APath, AppData) and
+     not SameText(APath, AppData) then
+    Exit(True);
+  if (LocalAppData <> '') and IsPathUnder(APath, LocalAppData) and
+     not SameText(APath, LocalAppData) then
+    Exit(True);
+  if (ProgramData <> '') and IsPathUnder(APath, ProgramData) and
+     not SameText(APath, ProgramData) then
+    Exit(True);
+
+  UnderProfile := (Profile <> '') and IsPathUnder(APath, Profile) and
+    not SameText(APath, Profile);
+  if UnderProfile then
+  begin
+    Relative := FirstRelativeComponent(APath, Profile);
+    if Relative.StartsWith('.') then
+    begin
+      for var DeniedDotFolder in SensitiveProfileDotFolders do
+        if SameText(Relative, DeniedDotFolder) then
+        begin
+          AResult.AddError(Format(
+            'Junction host path "%s" targets the sensitive profile folder "%s".',
+            [AReportedPath, Relative]));
+          Exit;
+        end;
+      Exit(True);
+    end;
+  end;
+
+  AResult.AddError(Format(
+    'Junction host path "%s" must be inside %%APPDATA%%, %%LOCALAPPDATA%%, %%PROGRAMDATA%%, or %%USERPROFILE%%\.<name>.',
+    [AReportedPath]));
+end;
+
+class function TPortappixPolicy.ValidateJunctionHost(const AHostPath: string;
+  const AResult: TPolicyResult): Boolean;
+var
+  Expanded: string;
+  ParentPath: string;
+  LeafName: string;
+  ResolvedParent: string;
+  ResolvedPath: string;
+  ResolveError: string;
 begin
   Result := False;
   if AHostPath.Trim = '' then
@@ -166,70 +244,31 @@ begin
 
   Expanded := TrimTrailingPathDelimiter(TPath.GetFullPath(Expanded));
 
-  AppData := TrimTrailingPathDelimiter(GetEnvironmentVariable('APPDATA'));
-  LocalAppData := TrimTrailingPathDelimiter(GetEnvironmentVariable('LOCALAPPDATA'));
-  ProgramData := TrimTrailingPathDelimiter(GetEnvironmentVariable('PROGRAMDATA'));
-  Profile := TrimTrailingPathDelimiter(GetEnvironmentVariable('USERPROFILE'));
+  if not ValidateJunctionHostLocation(Expanded, AHostPath, AResult) then
+    Exit;
 
-  for var Component in Expanded.Split(['\']) do
-    for var DeniedComponent in DeniedPathComponents do
-      if SameText(Component, DeniedComponent) then
-      begin
-        AResult.AddError(Format(
-          'Junction host path "%s" is in a protected system or user folder.', [AHostPath]));
-        Exit;
-      end;
-
-  if ((AppData <> '') and IsPathUnder(Expanded, AppData + '\Microsoft')) or
-     ((LocalAppData <> '') and IsPathUnder(Expanded, LocalAppData + '\Microsoft')) then
+  // The host leaf itself may be an existing junction that the runner is
+  // expected to preserve or replace. Resolve its parent only, then append the
+  // leaf so ancestor junctions cannot redirect the operation unnoticed.
+  ParentPath := TPath.GetDirectoryName(Expanded);
+  LeafName := TPath.GetFileName(Expanded);
+  if (ParentPath = '') or (LeafName = '') or
+     not ResolvePhysicalPath(ParentPath, ResolvedParent, ResolveError) then
   begin
-    AResult.AddError(Format('Junction host path "%s" is in a protected system folder.',
-      [AHostPath]));
+    if ResolveError = '' then
+      ResolveError := 'the host path has no resolvable parent directory';
+    AResult.AddError(Format(
+      'Unable to resolve junction host path "%s" through its existing ancestors: %s.',
+      [AHostPath, ResolveError]));
     Exit;
   end;
 
-  if ProgramData <> '' then
-    for var Subtree in SensitiveProgramDataSubtrees do
-      if IsPathUnder(Expanded, ProgramData + '\' + Subtree) then
-      begin
-        AResult.AddError(Format(
-          'Junction host path "%s" is in the operating-system subtree "%s".',
-          [AHostPath, Subtree]));
-        Exit;
-      end;
-
-  if (AppData <> '') and IsPathUnder(Expanded, AppData) and
-     not SameText(Expanded, AppData) then
-    Exit(True);
-  if (LocalAppData <> '') and IsPathUnder(Expanded, LocalAppData) and
-     not SameText(Expanded, LocalAppData) then
-    Exit(True);
-  if (ProgramData <> '') and IsPathUnder(Expanded, ProgramData) and
-     not SameText(Expanded, ProgramData) then
-    Exit(True);
-
-  UnderProfile := (Profile <> '') and IsPathUnder(Expanded, Profile) and
-    not SameText(Expanded, Profile);
-  if UnderProfile then
-  begin
-    Relative := FirstRelativeComponent(Expanded, Profile);
-    if Relative.StartsWith('.') then
-    begin
-      for var DeniedDotFolder in SensitiveProfileDotFolders do
-        if SameText(Relative, DeniedDotFolder) then
-        begin
-          AResult.AddError(Format(
-            'Junction host path "%s" targets the sensitive profile folder "%s".',
-            [AHostPath, Relative]));
-          Exit;
-        end;
-      Exit(True);
-    end;
-  end;
-
-  AResult.AddError(Format(
-    'Junction host path "%s" must be inside %%APPDATA%%, %%LOCALAPPDATA%%, %%PROGRAMDATA%%, or %%USERPROFILE%%\.<name>.',
-    [AHostPath]));
+  ResolvedPath := TrimTrailingPathDelimiter(TPath.GetFullPath(
+    TPath.Combine(ResolvedParent, LeafName)));
+  if not SameText(ResolvedPath, Expanded) and
+     not ValidateJunctionHostLocation(ResolvedPath, AHostPath, AResult) then
+    Exit;
+  Result := True;
 end;
 
 class function TPortappixPolicy.ValidateJunctionTarget(const ATargetPath: string;
