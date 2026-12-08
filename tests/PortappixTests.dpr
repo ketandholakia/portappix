@@ -175,6 +175,30 @@ begin
   end;
 end;
 
+var
+  // Tests that ended in an unexpected exception; repeated in the summary so
+  // an abort is never lost among the PASS/FAIL lines.
+  AbortedTests: TStringList;
+
+/// Runs one test procedure in isolation: an exception that escapes it is
+/// recorded as a failure naming the test, and the run continues with the
+/// next test instead of terminating the whole suite.
+procedure RunTest(const ATestName: string; const AProc: TProc);
+begin
+  try
+    AProc();
+  except
+    on E: Exception do
+    begin
+      Inc(Failed);
+      Writeln(Format('FAIL: %s aborted by unexpected %s: %s',
+        [ATestName, E.ClassName, E.Message]));
+      if AbortedTests <> nil then
+        AbortedTests.Add(Format('%s (%s: %s)', [ATestName, E.ClassName, E.Message]));
+    end;
+  end;
+end;
+
 procedure ExpectException(const AProc: TProc; const AName: string);
 begin
   try
@@ -8873,86 +8897,87 @@ begin
   RecordKeyBasePath := TPath.Combine(Root, 'recordauth1', 'rollback_key.bin');
   PortappixRecordKeyPathOverride := RecordKeyBasePath;
 {$ENDIF}
+  AbortedTests := TStringList.Create;
   try
-    TestTokenExpansion;
-    TestManifestParsing(Root);
-    TestPolicy;
-    TestRegistryQuoting;
-    TestConsentDescription;
-    TestJunctionAncestorPolicy(Root);
-    TestFileAndRegistryComponents;
-    TestCatalog(Root);
-    TestCatalogFreshnessAndCaps;
-    TestCatalogSignatureEnforcement(Root);
-    TestZipExtraction(Root);
-    TestZipBombAndHardening(Root);
-    TestZipExtractionHardening(Root);
-    TestHashing;
-    TestSignatureVerification;
-    TestQuoteArgumentAndHex;
-    TestSafeDeleteTree(Root);
-    TestStripArchivePrefixContainment(Root);
-    TestLaunchWaitSeam(Root);
-    TestJournal(Root);
-    TestTransactionPersistence(Root);
-    TestTransactionOrdering(Root);
-    TestRecoveryEngine(Root);
-    TestRecoveryPathSafety(Root);
-    TestLegacyJournal(Root);
-    TestReparseInspection;
-    TestJunctionPreservation(Root);
-    TestJunctionOwnership(Root);
-    TestJunctionRestoration(Root);
+    RunTest('TestTokenExpansion', procedure begin TestTokenExpansion; end);
+    RunTest('TestManifestParsing', procedure begin TestManifestParsing(Root); end);
+    RunTest('TestPolicy', procedure begin TestPolicy; end);
+    RunTest('TestRegistryQuoting', procedure begin TestRegistryQuoting; end);
+    RunTest('TestConsentDescription', procedure begin TestConsentDescription; end);
+    RunTest('TestJunctionAncestorPolicy', procedure begin TestJunctionAncestorPolicy(Root); end);
+    RunTest('TestFileAndRegistryComponents', procedure begin TestFileAndRegistryComponents; end);
+    RunTest('TestCatalog', procedure begin TestCatalog(Root); end);
+    RunTest('TestCatalogFreshnessAndCaps', procedure begin TestCatalogFreshnessAndCaps; end);
+    RunTest('TestCatalogSignatureEnforcement', procedure begin TestCatalogSignatureEnforcement(Root); end);
+    RunTest('TestZipExtraction', procedure begin TestZipExtraction(Root); end);
+    RunTest('TestZipBombAndHardening', procedure begin TestZipBombAndHardening(Root); end);
+    RunTest('TestZipExtractionHardening', procedure begin TestZipExtractionHardening(Root); end);
+    RunTest('TestHashing', procedure begin TestHashing; end);
+    RunTest('TestSignatureVerification', procedure begin TestSignatureVerification; end);
+    RunTest('TestQuoteArgumentAndHex', procedure begin TestQuoteArgumentAndHex; end);
+    RunTest('TestSafeDeleteTree', procedure begin TestSafeDeleteTree(Root); end);
+    RunTest('TestStripArchivePrefixContainment', procedure begin TestStripArchivePrefixContainment(Root); end);
+    RunTest('TestLaunchWaitSeam', procedure begin TestLaunchWaitSeam(Root); end);
+    RunTest('TestJournal', procedure begin TestJournal(Root); end);
+    RunTest('TestTransactionPersistence', procedure begin TestTransactionPersistence(Root); end);
+    RunTest('TestTransactionOrdering', procedure begin TestTransactionOrdering(Root); end);
+    RunTest('TestRecoveryEngine', procedure begin TestRecoveryEngine(Root); end);
+    RunTest('TestRecoveryPathSafety', procedure begin TestRecoveryPathSafety(Root); end);
+    RunTest('TestLegacyJournal', procedure begin TestLegacyJournal(Root); end);
+    RunTest('TestReparseInspection', procedure begin TestReparseInspection; end);
+    RunTest('TestJunctionPreservation', procedure begin TestJunctionPreservation(Root); end);
+    RunTest('TestJunctionOwnership', procedure begin TestJunctionOwnership(Root); end);
+    RunTest('TestJunctionRestoration', procedure begin TestJunctionRestoration(Root); end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestJunctionCrashBoundaries(Root);
+    RunTest('TestJunctionCrashBoundaries', procedure begin TestJunctionCrashBoundaries(Root); end);
 {$ENDIF}
-    TestNativeJunctionLifecycle;
+    RunTest('TestNativeJunctionLifecycle', procedure begin TestNativeJunctionLifecycle; end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestJunctionCrashBeforeIdentityPersisted(Root);
+    RunTest('TestJunctionCrashBeforeIdentityPersisted', procedure begin TestJunctionCrashBeforeIdentityPersisted(Root); end);
 {$ENDIF}
-    TestJunctionOwnershipUnpersistedIdentity(Root);
-    TestNativeJunctionIdentityMandatory;
-    TestRegistryOrdering(Root);
-    TestRegTimeoutAndRecovery(Root);
-    TestRecoveryRegistryFailureSafety(Root);
-    TestUnownedJunctionReviewExperience(Root);
-    TestTraceNoiseFilter;
-    TestTraceSnapshotAndDiff(Root);
-    TestTraceSnapshotCaps(Root);
-    TestTraceSuggestions(Root);
-    TestTraceReports(Root);
-    TestSemVer;
-    TestDataVersion(Root);
-    TestPendingUpdatesAndRollback(Root);
-    TestPendingUpdatesSecurity(Root);
-    TestRollback(Root);
-    TestVendorLinkAppInstallation(Root);
-    TestSettings(Root);
-    TestUpdateManager(Root);
-    TestOldLauncherVerification(Root);
-    TestIsValidSha256Hex;
-    TestRecordAuth(Root);
-    TestInstallationKeyIsolation(Root);
-    TestOldLauncherRecordAuth(Root);
-    TestReviewFailClosed(Root);
-    TestRollbackConcurrentReplacement(Root);
+    RunTest('TestJunctionOwnershipUnpersistedIdentity', procedure begin TestJunctionOwnershipUnpersistedIdentity(Root); end);
+    RunTest('TestNativeJunctionIdentityMandatory', procedure begin TestNativeJunctionIdentityMandatory; end);
+    RunTest('TestRegistryOrdering', procedure begin TestRegistryOrdering(Root); end);
+    RunTest('TestRegTimeoutAndRecovery', procedure begin TestRegTimeoutAndRecovery(Root); end);
+    RunTest('TestRecoveryRegistryFailureSafety', procedure begin TestRecoveryRegistryFailureSafety(Root); end);
+    RunTest('TestUnownedJunctionReviewExperience', procedure begin TestUnownedJunctionReviewExperience(Root); end);
+    RunTest('TestTraceNoiseFilter', procedure begin TestTraceNoiseFilter; end);
+    RunTest('TestTraceSnapshotAndDiff', procedure begin TestTraceSnapshotAndDiff(Root); end);
+    RunTest('TestTraceSnapshotCaps', procedure begin TestTraceSnapshotCaps(Root); end);
+    RunTest('TestTraceSuggestions', procedure begin TestTraceSuggestions(Root); end);
+    RunTest('TestTraceReports', procedure begin TestTraceReports(Root); end);
+    RunTest('TestSemVer', procedure begin TestSemVer; end);
+    RunTest('TestDataVersion', procedure begin TestDataVersion(Root); end);
+    RunTest('TestPendingUpdatesAndRollback', procedure begin TestPendingUpdatesAndRollback(Root); end);
+    RunTest('TestPendingUpdatesSecurity', procedure begin TestPendingUpdatesSecurity(Root); end);
+    RunTest('TestRollback', procedure begin TestRollback(Root); end);
+    RunTest('TestVendorLinkAppInstallation', procedure begin TestVendorLinkAppInstallation(Root); end);
+    RunTest('TestSettings', procedure begin TestSettings(Root); end);
+    RunTest('TestUpdateManager', procedure begin TestUpdateManager(Root); end);
+    RunTest('TestOldLauncherVerification', procedure begin TestOldLauncherVerification(Root); end);
+    RunTest('TestIsValidSha256Hex', procedure begin TestIsValidSha256Hex; end);
+    RunTest('TestRecordAuth', procedure begin TestRecordAuth(Root); end);
+    RunTest('TestInstallationKeyIsolation', procedure begin TestInstallationKeyIsolation(Root); end);
+    RunTest('TestOldLauncherRecordAuth', procedure begin TestOldLauncherRecordAuth(Root); end);
+    RunTest('TestReviewFailClosed', procedure begin TestReviewFailClosed(Root); end);
+    RunTest('TestRollbackConcurrentReplacement', procedure begin TestRollbackConcurrentReplacement(Root); end);
 {$IFDEF PORTAPPIX_TESTINJECT}
-    TestReviewPersistenceFailures(Root);
-    TestUpdateFailureInjection(Root);
-    TestReviewLockInversion(Root);
-    TestRenameByHandleLongPaths(Root);
-    TestLongPathInstallation;
+    RunTest('TestReviewPersistenceFailures', procedure begin TestReviewPersistenceFailures(Root); end);
+    RunTest('TestUpdateFailureInjection', procedure begin TestUpdateFailureInjection(Root); end);
+    RunTest('TestReviewLockInversion', procedure begin TestReviewLockInversion(Root); end);
+    RunTest('TestRenameByHandleLongPaths', procedure begin TestRenameByHandleLongPaths(Root); end);
+    RunTest('TestLongPathInstallation', procedure begin TestLongPathInstallation; end);
     // Phase 2 repro tests (each asserts FIXED behavior; fails pre-fix).
-    TestSchemaDowngradeRefused(Root);
-    TestConcurrentRenameBlocked(Root);
-    TestLauncherNeverMissingDuringSwap(Root);
-    TestReviewRaceCrossInstance(Root);
-    TestKeyCreationRaceSafe(Root);
-    TestCompanionRestoreOnRollback(Root);
-    TestCompanionManifestAfterFinalize(Root);
-    TestCompanionTransferFailureKeepsSources(Root);
-    TestCompanionRestoreFailureKeepsBackups(Root);
-    TestFinalizeResumeCheckpoints(Root);
+    RunTest('TestSchemaDowngradeRefused', procedure begin TestSchemaDowngradeRefused(Root); end);
+    RunTest('TestConcurrentRenameBlocked', procedure begin TestConcurrentRenameBlocked(Root); end);
+    RunTest('TestLauncherNeverMissingDuringSwap', procedure begin TestLauncherNeverMissingDuringSwap(Root); end);
+    RunTest('TestReviewRaceCrossInstance', procedure begin TestReviewRaceCrossInstance(Root); end);
+    RunTest('TestKeyCreationRaceSafe', procedure begin TestKeyCreationRaceSafe(Root); end);
+    RunTest('TestCompanionRestoreOnRollback', procedure begin TestCompanionRestoreOnRollback(Root); end);
+    RunTest('TestCompanionManifestAfterFinalize', procedure begin TestCompanionManifestAfterFinalize(Root); end);
+    RunTest('TestCompanionTransferFailureKeepsSources', procedure begin TestCompanionTransferFailureKeepsSources(Root); end);
+    RunTest('TestCompanionRestoreFailureKeepsBackups', procedure begin TestCompanionRestoreFailureKeepsBackups(Root); end);
+    RunTest('TestFinalizeResumeCheckpoints', procedure begin TestFinalizeResumeCheckpoints(Root); end);
     // Materialize the marker constant into the test-mode binary (byte-scanned
     // by the isolation tests); production binaries contain no reference and
     // therefore no marker bytes.
@@ -8961,14 +8986,14 @@ begin
       (Pos('TESTINJECT', InjectMarkerProbe) > 0),
       'the failure-injection marker constant is present in test builds');
 {$ENDIF}
-    TestReleaseUrlSecurity;
-    TestCliFinalizeArguments;
-    TestFinalizeDoesNotReplaceOwnImage(Root);
-    TestConsent(Root);
+    RunTest('TestReleaseUrlSecurity', procedure begin TestReleaseUrlSecurity; end);
+    RunTest('TestCliFinalizeArguments', procedure begin TestCliFinalizeArguments; end);
+    RunTest('TestFinalizeDoesNotReplaceOwnImage', procedure begin TestFinalizeDoesNotReplaceOwnImage(Root); end);
+    RunTest('TestConsent', procedure begin TestConsent(Root); end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestCrashPointGrammar;
-    TestCrashCheckpointCoverage(Root);
-    TestCrashPointNoOpWithEmpty;
+    RunTest('TestCrashPointGrammar', procedure begin TestCrashPointGrammar; end);
+    RunTest('TestCrashCheckpointCoverage', procedure begin TestCrashCheckpointCoverage(Root); end);
+    RunTest('TestCrashPointNoOpWithEmpty', procedure begin TestCrashPointNoOpWithEmpty; end);
 {$ENDIF}
   finally
 {$IFNDEF PORTAPPIX_TESTCRASH}
@@ -8981,6 +9006,13 @@ begin
   end;
 
   Writeln;
+  if AbortedTests.Count > 0 then
+  begin
+    Writeln(Format('%d test(s) aborted by an unexpected exception:', [AbortedTests.Count]));
+    for var Line in AbortedTests do
+      Writeln('  ', Line);
+  end;
+  AbortedTests.Free;
   Writeln(Format('Result: %d passed, %d failed', [Passed, Failed]));
   if Failed > 0 then
     ExitCode := 1
