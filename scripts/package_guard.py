@@ -10,8 +10,11 @@ no forbidden material:
   extensions; bare ``id_rsa``-style names).
 - Known secret-bearing configuration files (``.env*``, ``secrets.*``,
   ``credentials.json``).
-- PEM private-key markers inside file contents (``-----BEGIN ... PRIVATE
-  KEY-----``) and test-build markers, scanned incrementally for every entry.
+- PEM private-key blocks inside file contents (``-----BEGIN ... PRIVATE
+  KEY-----`` followed by a base64 body) and test-build markers, scanned
+  incrementally for every entry. A bare marker string with no key body (as
+  compiled into tools that parse keys, e.g. WinSCP or PuTTY) is not a key and
+  is not reported.
 - Nested ZIP archives and the legacy ``portappix.zip`` filename.
 
 Checks are case-insensitive and both ``\\`` and ``/`` separators are
@@ -40,6 +43,19 @@ SCAN_CHUNK_SIZE = 1024 * 1024
 PUBLIC_KEY_PEM_PATH = "keys/catalog_public.pem"
 PEM_PUBLIC_KEY_MARKER = re.compile(rb"-----BEGIN[A-Z0-9 ]*PUBLIC KEY-----")
 PEM_PRIVATE_KEY_MARKER = re.compile(rb"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----")
+# A real PEM private key: the BEGIN line, optional RFC 1421 headers (e.g.
+# "Proc-Type:" / "DEK-Info:" on encrypted keys) and a blank line, then at
+# least one base64 line of 32+ characters. Key-handling programs contain the
+# marker as a constant (typically followed by NUL or a format specifier); only
+# an actual key body is reported.
+PEM_PRIVATE_KEY_BLOCK = re.compile(
+    rb"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----[ \t]*\r?\n"
+    rb"(?:[A-Za-z0-9-]+:[^\r\n]*\r?\n)*"
+    rb"(?:[ \t]*\r?\n)?"
+    rb"[ \t]*[A-Za-z0-9+/=]{32,}")
+# Bytes of trailing context kept between scan chunks: enough for the BEGIN
+# line, encrypted-key headers and the first base64 line of a block.
+PEM_BLOCK_OVERLAP = 4096
 TEST_BUILD_MARKERS = (
     "PORTAPPIX-TESTCRASH-BUILD-2026-11-10",
     "PORTAPPIX-TESTUPDATE-BUILD-2026-11-10",
@@ -126,7 +142,7 @@ def path_findings(entry: str) -> list[tuple[str, str]]:
 def content_findings(entry: str, data: bytes) -> list[tuple[str, str]]:
     """Return (rule, detail) findings for an entry's bytes, or an empty list."""
     normalized = normalize_archive_path(entry)
-    if PEM_PRIVATE_KEY_MARKER.search(data):
+    if PEM_PRIVATE_KEY_BLOCK.search(data):
         return [("PEM_MARKER",
                  f"PEM private-key marker inside '{normalized}'")]
     if any(marker in data for marker in TEST_BUILD_MARKER_BYTES):
@@ -143,7 +159,7 @@ def _scan_entry(stream: BinaryIO) -> tuple[bool, bool, bool]:
     """Scan a ZIP member in bounded chunks, retaining enough overlap for markers."""
     markers = (PEM_PRIVATE_KEY_MARKER.pattern, PEM_PUBLIC_KEY_MARKER.pattern,
                *TEST_BUILD_MARKER_BYTES)
-    overlap_size = max(256, max(map(len, markers)) - 1)
+    overlap_size = max(PEM_BLOCK_OVERLAP, max(map(len, markers)) - 1)
     overlap = b""
     private_found = False
     public_found = False
@@ -153,7 +169,7 @@ def _scan_entry(stream: BinaryIO) -> tuple[bool, bool, bool]:
         if not chunk:
             break
         data = overlap + chunk
-        private_found = private_found or PEM_PRIVATE_KEY_MARKER.search(data) is not None
+        private_found = private_found or PEM_PRIVATE_KEY_BLOCK.search(data) is not None
         public_found = public_found or PEM_PUBLIC_KEY_MARKER.search(data) is not None
         test_found = test_found or any(marker in data for marker in TEST_BUILD_MARKER_BYTES)
         if private_found and public_found and test_found:

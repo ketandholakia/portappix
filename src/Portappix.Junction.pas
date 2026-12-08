@@ -38,6 +38,10 @@ const
   ReparseHeaderSize = SizeOf(ULONG) + SizeOf(USHORT) * 2;
   // Minimum bytes needed to read the header plus the tag-specific fields.
   MinReparseBufferSize = ReparseHeaderSize + SizeOf(USHORT) * 4;
+  // Where each tag's PathBuffer begins: mount points follow the four USHORT
+  // name fields directly; symbolic links have an extra ULONG Flags first.
+  MountPointPathBufferOffset = MinReparseBufferSize;
+  SymlinkPathBufferOffset = MinReparseBufferSize + SizeOf(ULONG);
   MaxReparseDataSize = 16 * 1024;
 
 type
@@ -192,18 +196,23 @@ var
   BufferEnd: Integer;
   SubstituteName, PrintName: string;
 
-  function ReadName(AOffset, ALength: USHORT): string;
-  var
-    Text: string;
+  // APathBufferOffset is where the tag's PathBuffer starts inside AData:
+  // mount points have 4 USHORT fields after the header (offset 16); symbolic
+  // links carry an extra ULONG Flags field (offset 20). Name offsets and
+  // lengths are byte counts relative to that PathBuffer.
+  function ReadName(APathBufferOffset: Integer; AOffset, ALength: USHORT): string;
   begin
     Result := '';
     if ALength = 0 then
       Exit;
-    if (16 + Integer(AOffset) + Integer(ALength)) > BufferEnd then
+    if Odd(ALength) then
+      raise ERangeError.Create('reparse name length is not a whole number of characters');
+    if (APathBufferOffset + Integer(AOffset) + Integer(ALength)) > BufferEnd then
       raise ERangeError.Create('reparse name exceeds the reparse buffer');
-    Text := PWChar(PByte(@Data.PathBuffer[0]) + AOffset);
-    SetLength(Text, ALength div SizeOf(WCHAR));
-    Result := Text;
+    // Copy exactly ALength bytes. The names carry no terminator, so scanning
+    // for one would read past the end of the buffer.
+    SetString(Result, PWideChar(PByte(@AData[0]) + APathBufferOffset + AOffset),
+      ALength div SizeOf(WCHAR));
   end;
 
 begin
@@ -240,8 +249,10 @@ begin
   if Data.ReparseTag = IO_REPARSE_TAG_MOUNT_POINT then
   begin
     try
-      SubstituteName := ReadName(Data.SubstituteNameOffset, Data.SubstituteNameLength);
-      PrintName := ReadName(Data.PrintNameOffset, Data.PrintNameLength);
+      SubstituteName := ReadName(MountPointPathBufferOffset,
+        Data.SubstituteNameOffset, Data.SubstituteNameLength);
+      PrintName := ReadName(MountPointPathBufferOffset,
+        Data.PrintNameOffset, Data.PrintNameLength);
     except
       on E: ERangeError do
       begin
@@ -264,9 +275,17 @@ begin
 
   if Data.ReparseTag = IO_REPARSE_TAG_SYMLINK then
   begin
+    if Length(AData) < SymlinkPathBufferOffset then
+    begin
+      AInspection.ErrorMessage := Format(
+        'the symbolic-link reparse buffer is too small (%d bytes)', [Length(AData)]);
+      Exit;
+    end;
     try
-      SubstituteName := ReadName(Data.SubstituteNameOffset, Data.SubstituteNameLength);
-      PrintName := ReadName(Data.PrintNameOffset, Data.PrintNameLength);
+      SubstituteName := ReadName(SymlinkPathBufferOffset,
+        Data.SubstituteNameOffset, Data.SubstituteNameLength);
+      PrintName := ReadName(SymlinkPathBufferOffset,
+        Data.PrintNameOffset, Data.PrintNameLength);
     except
       on E: ERangeError do
       begin

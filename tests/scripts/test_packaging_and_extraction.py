@@ -173,6 +173,53 @@ def test_package_guard_archive_rules_and_streaming() -> None:
               "package guard finds a test marker past 10 MB across a stream chunk boundary")
 
 
+# Synthetic material only: assembled at runtime so no PEM marker appears
+# verbatim in this file, and the body is not a key.
+_BEGIN = b"-----BEGIN " + b"RSA " + b"PRIVATE KEY-----"
+_BODY = b"c2ltdWxhdGVkIHRlc3QgZml4dHVyZTogbmV2ZXIgYSB2YWxpZCBrZXk="
+
+
+def test_package_guard_pem_blocks() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+
+        # A key-handling binary (WinSCP, PuTTY) carries the marker as a string
+        # constant with no key body after it. That is not a leaked key.
+        constant_only = b"MZ\x00" + _BEGIN + b"\x00%s\x00" + _BEGIN + b"\n\x00\x00"
+        archive = root / "tool.zip"
+        build_zip(archive, ["App/tool.exe"], constant_only)
+        findings = package_guard.check_archive(archive)
+        check(not any(f.rule == "PEM_MARKER" for f in findings),
+              "package guard ignores a bare PEM marker constant inside a binary")
+
+        # An actual key block is still reported.
+        block = b"notes\n" + _BEGIN + b"\n" + _BODY + b"\n"
+        archive = root / "leak.zip"
+        build_zip(archive, ["App/config.txt"], block)
+        findings = package_guard.check_archive(archive)
+        check(any(f.rule == "PEM_MARKER" for f in findings),
+              "package guard reports a PEM private-key block with a body")
+
+        # Encrypted (RFC 1421 header) keys with CRLF endings are reported too.
+        encrypted = (_BEGIN + b"\r\nProc-Type: 4,ENCRYPTED\r\n"
+                     b"DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\r\n\r\n"
+                     + _BODY + b"\r\n")
+        archive = root / "enc.zip"
+        build_zip(archive, ["App/key.txt"], encrypted)
+        findings = package_guard.check_archive(archive)
+        check(any(f.rule == "PEM_MARKER" for f in findings),
+              "package guard reports an encrypted PEM key block with headers")
+
+        # A block split across a scan chunk boundary is still found.
+        boundary = 2 * package_guard.SCAN_CHUNK_SIZE
+        split = (b"x" * (boundary - 20)) + _BEGIN + b"\n" + _BODY + b"\n"
+        archive = root / "split.zip"
+        build_zip(archive, ["App/big.bin"], split)
+        findings = package_guard.check_archive(archive)
+        check(any(f.rule == "PEM_MARKER" for f in findings),
+              "package guard finds a PEM key block across a stream chunk boundary")
+
+
 def main() -> int:
     print("Portappix packaging/extraction tests")
     print("------------------------------------")
@@ -180,6 +227,7 @@ def main() -> int:
     test_release_exclusions()
     test_release_staging_guard()
     test_package_guard_archive_rules_and_streaming()
+    test_package_guard_pem_blocks()
     print()
     print(f"Result: {Passed} passed, {Failed} failed")
     return 1 if Failed else 0

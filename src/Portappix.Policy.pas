@@ -51,7 +51,7 @@ const
     'PATHEXT', 'PROGRAMDATA', 'PUBLIC', 'XDG_CONFIG_HOME',
     'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'USERNAME');
 
-  PathLikeEnvironmentVariables: array[0..1] of string = ('PATH', 'PATHEXT');
+  PathLikeEnvironmentVariables: array[0..0] of string = ('PATH');
 
   DeniedPathComponents: array[0..7] of string = (
     'Documents', 'Desktop', 'Downloads', 'OneDrive', 'Windows', 'System32',
@@ -377,6 +377,48 @@ begin
   end;
 end;
 
+function IsFileExtensionEntry(const AEntry: string): Boolean;
+begin
+  // ".exe", ".cmd", ".py": a dot followed by 1-15 letters, digits or "_".
+  // Anything path-like (separators, tokens, %VAR%) is not an extension.
+  Result := (Length(AEntry) >= 2) and (Length(AEntry) <= 16) and (AEntry[1] = '.');
+  if not Result then
+    Exit;
+  for var Index := 2 to Length(AEntry) do
+    if not CharInSet(AEntry[Index], ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      Exit(False);
+end;
+
+function ValidatePathExtEntries(const AName, AValue: string;
+  const AResult: TPolicyResult): Boolean;
+var
+  HasEntry: Boolean;
+begin
+  // PATHEXT is a list of file extensions, not directories, so the {app} /
+  // {data} rooting rule of PATH does not apply. Each entry must be a plain
+  // extension; a %PATHEXT% reference to inherit the host list is allowed.
+  Result := True;
+  HasEntry := False;
+  for var Entry in AValue.Split([';']) do
+  begin
+    var Trimmed := Entry.Trim;
+    if Trimmed = '' then
+      Continue;
+    HasEntry := True;
+    if SameText(Trimmed, '%PATHEXT%') or IsFileExtensionEntry(Trimmed) then
+      Continue;
+    AResult.AddError(Format(
+      'PATHEXT entry "%s" in "%s" must be a file extension such as ".exe".',
+      [Trimmed, AName]));
+    Result := False;
+  end;
+  if not HasEntry then
+  begin
+    AResult.AddError(Format('Environment variable "%s" must not be empty.', [AName]));
+    Result := False;
+  end;
+end;
+
 class function TPortappixPolicy.ValidateEnvironment(
   const AEnvironment: TDictionary<string, string>; const AResult: TPolicyResult): Boolean;
 var
@@ -438,6 +480,11 @@ begin
       if not ValidatePathEntries(Pair.Key, Pair.Value, AResult) then
         Result := False;
     end
+    else if SameText(Pair.Key, 'PATHEXT') then
+    begin
+      if not ValidatePathExtEntries(Pair.Key, Pair.Value, AResult) then
+        Result := False;
+    end
     else if IsPathLike and not ContainsText(Pair.Value, '{app}') and
        not ContainsText(Pair.Value, '{data}') then
     begin
@@ -478,6 +525,16 @@ var
 begin
   Builder := TStringBuilder.Create;
   try
+    // The program and its arguments are part of what the user approves (the
+    // consent hash covers them), so show them first.
+    Builder.AppendLine('Program:');
+    Builder.AppendLine('  ' + AManifest.Exe);
+    Builder.AppendLine('Arguments:');
+    if AManifest.Args.Trim = '' then
+      Builder.AppendLine('  (none)')
+    else
+      Builder.AppendLine('  ' + AManifest.Args);
+
     Builder.AppendLine('Registry keys:');
     if Length(AManifest.RegistryKeys) = 0 then
       Builder.AppendLine('  (none)')

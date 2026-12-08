@@ -548,6 +548,141 @@ begin
     Result.Free;
     Env.Free;
   end;
+
+  // Registry keys reach reg.exe on a command line: a double quote would split
+  // the argument, so it is refused by policy.
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateRegistryPath(
+      'HKCU\Software\Vendor\App" HKCU\Software\Microsoft "z', Result),
+      'Policy denies a registry key containing a double quote');
+  finally
+    Result.Free;
+  end;
+
+  // Wow6432Node as the "vendor" would sidestep the vendor deny-list.
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateRegistryPath(
+      'HKCU\Software\Wow6432Node\Microsoft\Windows', Result),
+      'Policy denies HKCU\Software\Wow6432Node');
+  finally
+    Result.Free;
+  end;
+
+  // PATHEXT is a list of extensions, not directories.
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '.COM;.EXE;.BAT;.CMD;.PY');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows a PATHEXT list of plain extensions');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '.PY;%PATHEXT%');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows PATHEXT to extend the host list with %PATHEXT%');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '{app}\evil;.EXE');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a PATHEXT entry that is not an extension');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', ' ; ');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects an empty PATHEXT');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+end;
+
+procedure TestRegistryQuoting;
+var
+  Ops: IPortappixRegistryOps;
+  Ran: Boolean;
+  Raised: Boolean;
+begin
+  Ran := False;
+  Ops := TPortappixRegistryOps.Create(
+    function(const ACommandLine: string; out AExitCode: Cardinal;
+      const ACurrentDirectory: string; const ATimeoutMs: DWORD): Boolean
+    begin
+      Ran := True;
+      AExitCode := 0;
+      Result := True;
+    end);
+
+  // Defence in depth below the policy layer: even a key that bypassed policy
+  // (e.g. read back from a journal) never reaches reg.exe with a quote.
+  Raised := False;
+  try
+    Ops.DeleteKey('HKCU\Software\Vendor\App" HKCU\Software\Microsoft "z');
+  except
+    on E: EPortappixRegistryError do
+      Raised := True;
+  end;
+  Check(Raised and not Ran,
+    'Registry ops refuse to build a reg.exe command line from a quoted key');
+
+  Raised := False;
+  try
+    Ops.ExportKey('HKCU\Software\Vendor\App', 'C:\out\');
+  except
+    on E: EPortappixRegistryError do
+      Raised := True;
+  end;
+  Check(Raised and not Ran,
+    'Registry ops refuse an argument ending in a backslash (it would escape the quote)');
+
+  Check(Ops.DeleteKey('HKCU\Software\Vendor\App') and Ran,
+    'Registry ops still run reg.exe for an ordinary key');
+end;
+
+procedure TestConsentDescription;
+var
+  Dir, ManifestPath: string;
+  Manifest: TPortappixManifest;
+  Text: string;
+begin
+  Dir := TPath.Combine(TPath.GetTempPath, 'portappix-consent-' +
+    IntToStr(GetTickCount64));
+  ForceDirectories(Dir);
+  try
+    ManifestPath := TPath.Combine(Dir, 'app.json');
+    TFile.WriteAllText(ManifestPath,
+      '{"schema":1,"id":"consentdemo","exe":"App\\tool.exe","args":"--portable --x"}',
+      TEncoding.UTF8);
+    Manifest := TPortappixManifest.LoadFromFile(ManifestPath);
+    try
+      Text := TPortappixPolicy.DescribeManifest(Manifest);
+      Check(ContainsText(Text, 'App\tool.exe') and ContainsText(Text, '--portable --x'),
+        'Consent description shows the program and its arguments');
+    finally
+      Manifest.Free;
+    end;
+  finally
+    TDirectory.Delete(Dir, True);
+  end;
 end;
 
 procedure TestCatalog(const ARoot: string);
@@ -2347,6 +2482,65 @@ begin
     Check((not ParseReparseBuffer(Data, 'synthetic', Inspection)) and
       (Inspection.ErrorMessage <> '') and (not Inspection.TargetParsed),
       'Inspection: an empty substitute name is ambiguous and not parsed');
+
+    // Mount point whose names run to the very end of the buffer with no
+    // terminator and no padding: the parser must copy exactly the declared
+    // bytes instead of scanning past the buffer for a null.
+    begin
+      var SubName := '\??\C:\exact';
+      var SubBytes := Length(SubName) * SizeOf(WideChar);
+      SetLength(Data, MountPointPathBufferOffset + SubBytes);
+      FillChar(Data[0], Length(Data), 0);
+      Data2 := PReparseDataBuffer(@Data[0]);
+      Data2.ReparseTag := IO_REPARSE_TAG_MOUNT_POINT;
+      Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+      Data2.SubstituteNameOffset := 0;
+      Data2.SubstituteNameLength := USHORT(SubBytes);
+      Move(SubName[1], Data[MountPointPathBufferOffset], SubBytes);
+      Check(ParseReparseBuffer(Data, 'synthetic', Inspection) and
+        Inspection.TargetParsed and (Inspection.Target = 'C:\exact'),
+        'Inspection: an unterminated mount-point name is read exactly, not past the buffer');
+    end;
+
+    // Odd byte length cannot be a UTF-16 name.
+    SetLength(Data, MountPointPathBufferOffset + 8);
+    FillChar(Data[0], Length(Data), 0);
+    Data2 := PReparseDataBuffer(@Data[0]);
+    Data2.ReparseTag := IO_REPARSE_TAG_MOUNT_POINT;
+    Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+    Data2.SubstituteNameLength := 3;
+    Check(not ParseReparseBuffer(Data, 'synthetic', Inspection) and
+      (Inspection.ErrorMessage <> ''),
+      'Inspection: an odd reparse name length is rejected');
+
+    // Symbolic links carry a ULONG Flags field before their PathBuffer; the
+    // names must be read from after it, not with the mount-point layout.
+    begin
+      var SymName := '\??\C:\symtarget';
+      var SymBytes := Length(SymName) * SizeOf(WideChar);
+      SetLength(Data, SymlinkPathBufferOffset + SymBytes);
+      FillChar(Data[0], Length(Data), 0);
+      Data2 := PReparseDataBuffer(@Data[0]);
+      Data2.ReparseTag := IO_REPARSE_TAG_SYMLINK;
+      Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+      Data2.SubstituteNameOffset := 0;
+      Data2.SubstituteNameLength := USHORT(SymBytes);
+      PCardinal(@Data[MountPointPathBufferOffset])^ := 0; // Flags: absolute
+      Move(SymName[1], Data[SymlinkPathBufferOffset], SymBytes);
+      Check(ParseReparseBuffer(Data, 'synthetic', Inspection) and
+        (Inspection.Kind = rkSymlink) and (Inspection.Target = 'C:\symtarget'),
+        'Inspection: a symbolic-link target is parsed after its Flags field');
+    end;
+
+    // A real symbolic link (when the host allows creating one) reports its
+    // actual target.
+    if SymlinkCreated then
+    begin
+      Inspection := InspectPath(TPath.Combine(Root, 'sym'));
+      Check(Inspection.TargetParsed and
+        TPortappixTransaction.SameCanonicalPath(Inspection.Target, TargetDir),
+        'Inspection: a real symbolic link reports its exact target');
+    end;
   finally
     // Remove only the objects this test created. Junction deletion is
     // non-recursive, so the target tree survives until the final delete.
@@ -8683,6 +8877,8 @@ begin
     TestTokenExpansion;
     TestManifestParsing(Root);
     TestPolicy;
+    TestRegistryQuoting;
+    TestConsentDescription;
     TestJunctionAncestorPolicy(Root);
     TestFileAndRegistryComponents;
     TestCatalog(Root);
