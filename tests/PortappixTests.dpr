@@ -873,79 +873,109 @@ end;
 procedure TestJunctionAncestorPolicy(const ARoot: string);
 var
   AppData, TestName, AllowedRoot, JunctionPath, HostPath, TargetPath: string;
+  PlainHostPath: string;
   AppDir, ManifestPath, EscapedHostPath: string;
+  OriginalAppData: string;
+  HadAppData: Boolean;
   Guid: TGUID;
   Policy: TPolicyResult;
   Runner: TPortableAppRunner;
   Rejected: Boolean;
 begin
-  AppData := GetEnvironmentVariable('APPDATA');
-  if AppData = '' then
-  begin
-    Check(False, 'Junction ancestor policy: APPDATA is required for this test');
-    Exit;
-  end;
   if CreateGUID(Guid) <> 0 then
   begin
     Check(False, 'Junction ancestor policy: unable to create a unique fixture name');
     Exit;
   end;
-
   TestName := 'PortappixAncestorTest-' +
     GUIDToString(Guid).Replace('{', '').Replace('}', '');
-  AllowedRoot := TPath.Combine(AppData, TestName);
-  JunctionPath := TPath.Combine(AllowedRoot, 'redirect');
-  HostPath := TPath.Combine(JunctionPath, 'host');
-  TargetPath := TPath.Combine(TPath.Combine(AppData, 'Microsoft'), TestName);
-  AppDir := TPath.Combine(TPath.Combine(ARoot, 'Apps'), 'ancestorcheck');
-  ManifestPath := TPath.Combine(AppDir, 'app.json');
-  ForceDirectories(AllowedRoot);
-  ForceDirectories(TargetPath);
-  ForceDirectories(AppDir);
 
-  if not CreateJunction(JunctionPath, TargetPath) then
-  begin
-    Check(False, 'Junction ancestor policy: fixture junction could not be created');
-    SafeDeleteTree(AllowedRoot);
-    SafeDeleteTree(TargetPath);
-    Exit;
-  end;
-
+  // Run against a private APPDATA under the test root rather than the real
+  // profile: the test then never writes into the user's %APPDATA%, and it
+  // behaves the same on hosts where %APPDATA% is virtualized (MSIX-packaged
+  // parents redirect it to a per-package LocalCache, so a junction created
+  // there does not resolve the way the test expects). The policy reads
+  // APPDATA at call time, so the override covers every check below.
+  AppData := TPath.Combine(ARoot, 'ancestor-appdata');
+  ForceDirectories(AppData);
+  OriginalAppData := GetEnvironmentVariable('APPDATA');
+  HadAppData := OriginalAppData <> '';
+  SetEnvironmentVariable('APPDATA', PChar(AppData));
   try
-    Policy := TPolicyResult.Create;
-    try
-      Check(not TPortappixPolicy.ValidateJunctionHost(HostPath, Policy),
-        'Junction ancestor policy: a redirect into APPDATA\\Microsoft is denied');
-    finally
-      Policy.Free;
+    AllowedRoot := TPath.Combine(AppData, TestName);
+    JunctionPath := TPath.Combine(AllowedRoot, 'redirect');
+    HostPath := TPath.Combine(JunctionPath, 'host');
+    PlainHostPath := TPath.Combine(TPath.Combine(AllowedRoot, 'plain'), 'host');
+    TargetPath := TPath.Combine(TPath.Combine(AppData, 'Microsoft'), TestName);
+    AppDir := TPath.Combine(TPath.Combine(ARoot, 'Apps'), 'ancestorcheck');
+    ManifestPath := TPath.Combine(AppDir, 'app.json');
+    ForceDirectories(AllowedRoot);
+    ForceDirectories(TPath.GetDirectoryName(PlainHostPath));
+    ForceDirectories(TargetPath);
+    ForceDirectories(AppDir);
+
+    if not CreateJunction(JunctionPath, TargetPath) then
+    begin
+      Check(False, 'Junction ancestor policy: fixture junction could not be created');
+      SafeDeleteTree(AllowedRoot);
+      SafeDeleteTree(TargetPath);
+      Exit;
     end;
 
-    EscapedHostPath := HostPath.Replace('\', '\\');
-    TFile.WriteAllText(ManifestPath,
-      '{"schema":1,"id":"ancestorcheck","name":"ancestorcheck",' +
-      '"exe":"missing.exe","junctions":{"' + EscapedHostPath +
-      '":"{data}\\target"}}', TEncoding.UTF8);
-    Runner := TPortableAppRunner.Create(ManifestPath, ARoot);
     try
-      Rejected := False;
+      // Positive control: the same layout without the redirect is allowed, so
+      // the denial below is caused by the redirect and not by an unrelated
+      // resolution failure.
+      Policy := TPolicyResult.Create;
       try
-        Runner.Run;
-      except
-        on E: EPortappixPolicyError do
-          Rejected := True;
+        Check(TPortappixPolicy.ValidateJunctionHost(PlainHostPath, Policy),
+          'Junction ancestor policy: an unredirected host under APPDATA is allowed');
+      finally
+        Policy.Free;
       end;
-      Check(Rejected,
-        'Junction ancestor policy: Runner rejects a redirected host before mutation');
-      Check(not TDirectory.Exists(HostPath),
-        'Junction ancestor policy: redirected host leaf was not created');
+
+      Policy := TPolicyResult.Create;
+      try
+        Check(not TPortappixPolicy.ValidateJunctionHost(HostPath, Policy),
+          'Junction ancestor policy: a redirect into APPDATA\\Microsoft is denied');
+      finally
+        Policy.Free;
+      end;
+
+      EscapedHostPath := HostPath.Replace('\', '\\');
+      TFile.WriteAllText(ManifestPath,
+        '{"schema":1,"id":"ancestorcheck","name":"ancestorcheck",' +
+        '"exe":"missing.exe","junctions":{"' + EscapedHostPath +
+        '":"{data}\\target"}}', TEncoding.UTF8);
+      Runner := TPortableAppRunner.Create(ManifestPath, ARoot);
+      try
+        Rejected := False;
+        try
+          Runner.Run;
+        except
+          on E: EPortappixPolicyError do
+            Rejected := True;
+        end;
+        Check(Rejected,
+          'Junction ancestor policy: Runner rejects a redirected host before mutation');
+        Check(not TDirectory.Exists(HostPath),
+          'Junction ancestor policy: redirected host leaf was not created');
+      finally
+        Runner.Free;
+      end;
     finally
-      Runner.Free;
+      if IsReparsePoint(JunctionPath) then
+        DeleteJunction(JunctionPath);
+      SafeDeleteTree(AllowedRoot);
+      SafeDeleteTree(TargetPath);
     end;
   finally
-    if IsReparsePoint(JunctionPath) then
-      DeleteJunction(JunctionPath);
-    SafeDeleteTree(AllowedRoot);
-    SafeDeleteTree(TargetPath);
+    // Restore the caller's APPDATA exactly (including "unset").
+    if HadAppData then
+      SetEnvironmentVariable('APPDATA', PChar(OriginalAppData))
+    else
+      SetEnvironmentVariable('APPDATA', nil);
+    SafeDeleteTree(AppData);
   end;
 end;
 
