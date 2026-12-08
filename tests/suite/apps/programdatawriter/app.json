@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "programdatawriter",
+  "name": "Fake ProgramData Writer",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "programdatawriter.exe",
+  "junctions": {
+    "%PROGRAMDATA%\\PortappixTest": "{data}\\ProgramData"
+  }
+}

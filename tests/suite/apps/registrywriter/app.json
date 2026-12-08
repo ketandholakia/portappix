@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "registrywriter",
+  "name": "Fake Registry Writer",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "registrywriter.exe",
+  "registry": [
+    "HKCU\\Software\\PortappixTest\\RegistryWriter"
+  ]
+}

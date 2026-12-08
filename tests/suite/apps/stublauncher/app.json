@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "stublauncher",
+  "name": "Fake Stub Launcher",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "stublauncher.exe",
+  "env": {
+    "LOCALAPPDATA": "{data}\\LocalAppData"
+  }
+}

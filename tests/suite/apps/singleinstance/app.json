@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "singleinstance",
+  "name": "Fake Single Instance",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "singleinstance.exe"
+}
