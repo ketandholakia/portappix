@@ -485,6 +485,7 @@ begin
         Now, txPreparing, DataDirFor(AAppId), False,
         PortappixOwnershipFieldIdentity);
       Transaction.OnLog := FOnLog;
+      Transaction.TrackPortableExport;
       Transaction.Persist;               // 'preparing' is durable on disk
       Transaction.ApplyState(txPrepared); // intent complete; mutations may begin
       Result := Transaction;
@@ -861,42 +862,23 @@ function TPortappixJournal.ReconcileOneTransaction(
   const ATx: TPortappixTransaction): Boolean;
 var
   Reconciler: TPortappixTransactionReconciler;
-  KeysList: TList<string>;
   Index: Integer;
   Op: TPortappixTxOperation;
+  Captured: Boolean;
 begin
   Reconciler := TPortappixTransactionReconciler.Create(FRegistryOps, FHostPathOps, FOnLog);
   try
     if ATx.Legacy then
       Exit(RecoverLegacyTransaction(ATx));
 
-    if (ATx.State in [txRunning, txCleaning]) and (ATx.DataDir <> '') and TDirectory.Exists(ATx.DataDir) then
-    begin
-      KeysList := TList<string>.Create;
-      try
-        for Index := 0 to ATx.GetOperationCount - 1 do
-        begin
-          Op := ATx.OperationAt(Index);
-          if (Op.Kind in [okRegistryBackup, okRegistryDelete]) and (Op.RegistryKey <> '') then
-            if not KeysList.Contains(Op.RegistryKey) then
-              KeysList.Add(Op.RegistryKey);
-        end;
-        if KeysList.Count > 0 then
-        begin
-          if not ExportKeysToRegistryFile(FRegistryOps, KeysList.ToArray, ATx.DataDir, FOnLog) then
-          begin
-            ATx.SetErrorPersisted('Recovery aborted: live registry export failed; host keys kept in place for retry.');
-            Exit(False);
-          end;
-        end;
-      finally
-        KeysList.Free;
-      end;
-    end;
+    Captured := CapturePortableRegistry(ATx, FRegistryOps, FOnLog);
+    Reconciler.KeepRegistry := not Captured;
 
     if not Reconciler.ReconcileTransaction(ATx) then
     begin
-      if Reconciler.ManualFailure then
+      // recoveryRequired is never retried, so it waits until the app's
+      // registry data is saved and the host keys can be restored.
+      if Reconciler.ManualFailure and Captured then
       begin
         ATx.ApplyState(txRecoveryRequired);
         for Index := 0 to ATx.GetOperationCount - 1 do
@@ -913,6 +895,9 @@ begin
         Log(Format('Transaction "%s" is now recoveryRequired; manual intervention is ' +
           'required before app "%s" can run.', [ATx.TxId, ATx.AppId]));
       end
+      else if not Captured then
+        ATx.SetErrorPersisted('Recovery incomplete: live registry export failed; ' +
+          'host keys kept in place for retry.')
       else
         ATx.SetErrorPersisted('Recovery incomplete: ' + Reconciler.LastError);
       Exit(False);

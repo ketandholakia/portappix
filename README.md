@@ -148,10 +148,14 @@ marked done afterwards, so a crash at any point is recoverable.
    each hijacked key from its backup, remove created junctions (only when
    the live target matches the record), restore `<HostPath>_host_backup`,
    and complete the transaction (`completed`, transaction directory removed).
+   If the export fails, the host registry keys are **not** cleared or restored:
+   junctions and directories are restored, and the transaction is kept so the
+   next recovery can retry the export.
 
-A pre-launch failure or a crash runs the same reconciliation from the last
-durable state; anything it cannot resolve safely becomes
-`recoveryRequired` and blocks new runs until resolved.
+A pre-launch failure runs the same cleanup at once (without an export, since
+the app never ran). After a crash, recovery reconciles from the last durable
+state; anything it cannot resolve safely becomes `recoveryRequired` and blocks
+new runs until resolved.
 `ERROR_ELEVATION_REQUIRED` (740) raises `EPortappixElevationRequired` with
 a clear message.
 

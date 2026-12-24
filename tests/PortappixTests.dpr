@@ -59,10 +59,16 @@ type
     FExportSucceeds: Boolean;
     FImportSucceeds: Boolean;
     FDeleteSucceeds: Boolean;
+    FFailDataExport: Boolean;
+    FFailImportName: string;
   public
     constructor Create;
     destructor Destroy; override;
     procedure AddKey(const AKey: string);
+    // Fails only the export into Data\<id>; host backups still succeed.
+    property FailDataExport: Boolean read FFailDataExport write FFailDataExport;
+    // Fails only the import of the file with this name.
+    property FailImportName: string read FFailImportName write FFailImportName;
     function KeyExists(const AKey: string): Boolean;
     function ExportKey(const AKey, AFileName: string): Boolean;
     function ImportFile(const AFileName: string): Boolean;
@@ -3958,6 +3964,9 @@ function TFakeTxRegistryOps.ExportKey(const AKey, AFileName: string): Boolean;
 begin
   if not FExportSucceeds then
     Exit(False);
+  if FFailDataExport and
+     TPath.GetFileName(AFileName).StartsWith('registry.export.') then
+    Exit(False);
   FCallLog.Add('export:' + AKey);
   ForceDirectories(TPath.GetDirectoryName(AFileName));
   TFile.WriteAllText(AFileName,
@@ -3973,6 +3982,9 @@ var
   Line, TrimmedLine, RegKey: string;
 begin
   if not FImportSucceeds then
+    Exit(False);
+  if (FFailImportName <> '') and
+     SameText(TPath.GetFileName(AFileName), FFailImportName) then
     Exit(False);
   FCallLog.Add('import:' + TPath.GetFileName(AFileName));
   if TFile.Exists(AFileName) then
@@ -4414,6 +4426,210 @@ begin
   finally
     Journal.Free;
   end;
+end;
+
+// The cleanup and recovery paths must neither lose the app's registry data nor
+// replace it with the host's, and every failed run must restore the host.
+procedure TestCleanupDataSafety(const ARoot: string);
+const
+  Key = 'HKCU\Software\Vendor\Safety';
+  Portable = '"Value"="portable"';
+var
+  Root: string;
+  RegOps: TFakeTxRegistryOps;
+  HostOps: TFakeHostPathOps;
+  RegOpsRef: IPortappixRegistryOps;
+  HostOpsRef: IPortappixHostPathOps;
+  Journal: TPortappixJournal;
+  JournalRef: IPortappixJournal;
+
+  procedure NewFakes;
+  begin
+    RegOps := TFakeTxRegistryOps.Create;
+    HostOps := TFakeHostPathOps.Create;
+    RegOpsRef := RegOps;
+    HostOpsRef := HostOps;
+    Journal := TPortappixJournal.Create(Root, RegOps, HostOps);
+    JournalRef := Journal;
+  end;
+
+  function RegistryFile(const AAppId: string): string;
+  begin
+    Result := TPath.Combine(Root, 'Data\' + AAppId + '\registry.reg');
+  end;
+
+  function HostPath(const AAppId: string): string;
+  begin
+    Result := ExpandPercentVariables('%APPDATA%') + '\Portappix-' + AAppId;
+  end;
+
+  // Runs a real, instantly exiting process and returns the error Run raised.
+  function RunApp(const AAppId: string): string;
+  var
+    AppDir, ManifestFile: string;
+    Runner: TPortableAppRunner;
+  begin
+    Result := '';
+    AppDir := TPath.Combine(Root, 'Apps\' + AAppId);
+    ForceDirectories(AppDir);
+    ManifestFile := TPath.Combine(AppDir, 'app.json');
+    TFile.WriteAllText(ManifestFile, Format(
+      '{"id":"%s","exe":"%s","args":"/c exit 0",' +
+      '"registry":["HKCU\\Software\\Vendor\\Safety"],' +
+      '"junctions":{"%%APPDATA%%\\Portappix-%0:s":"{data}\\JTarget"}}',
+      [AAppId, StringReplace(GetEnvironmentVariable('ComSpec'), '\', '\\',
+        [rfReplaceAll])]), TEncoding.UTF8);
+    ForceDirectories(TPath.GetDirectoryName(RegistryFile(AAppId)));
+    TFile.WriteAllText(RegistryFile(AAppId), RegistryFileHeader + sLineBreak +
+      sLineBreak + '[' + Key + ']' + sLineBreak + Portable + sLineBreak,
+      TEncoding.Unicode);
+
+    Runner := TPortableAppRunner.Create(ManifestFile, JournalRef, Root, RegOpsRef);
+    try
+      Runner.HostPathOps := HostOpsRef;
+      try
+        Runner.Run;
+      except
+        on E: Exception do
+          Result := E.Message;
+      end;
+    finally
+      Runner.Free;
+    end;
+  end;
+
+  function TransactionDir(const AAppId: string): string;
+  begin
+    Result := '';
+    if TDirectory.Exists(Journal.TransactionsDirectory) then
+      for var Dir in TDirectory.GetDirectories(Journal.TransactionsDirectory) do
+        if TPath.GetFileName(Dir).StartsWith(AAppId + '-') then
+          Result := Dir;
+  end;
+
+  function JournalText(const AAppId: string): string;
+  begin
+    Result := TFile.ReadAllText(
+      TPath.Combine(TransactionDir(AAppId), 'transaction.json'), TEncoding.UTF8);
+  end;
+
+  function Calls(const AEntry: string): Integer;
+  begin
+    Result := 0;
+    for var Line in RegOps.CallLog do
+      if SameText(Line, AEntry) then
+        Inc(Result);
+  end;
+
+  function RestoreImports: Integer;
+  begin
+    Result := 0;
+    for var Line in RegOps.CallLog do
+      if Line.StartsWith('import:registry_backup_') then
+        Inc(Result);
+  end;
+
+begin
+  Writeln('Testing cleanup data safety...');
+  Root := TPath.Combine(ARoot, 'cleanup-safety');
+  ForceDirectories(Root);
+
+  // 1. A failure before the launch restores the host straight away.
+  NewFakes;
+  RegOps.AddKey(Key);
+  RegOps.FailImportName := 'registry.reg';
+  Check(RunApp('prelaunch') <> '', 'Cleanup safety: the pre-launch failure is raised');
+  Check(RegOps.KeyExists(Key) and (RestoreImports = 1),
+    'Cleanup safety: a pre-launch failure restores the host registry key');
+  Check(not HostOps.PathExists(HostPath('prelaunch')),
+    'Cleanup safety: a pre-launch failure removes the junction');
+  Check(TransactionDir('prelaunch') = '',
+    'Cleanup safety: a pre-launch failure leaves no transaction behind');
+  Check(Calls('export:' + Key) = 1,
+    'Cleanup safety: host keys are not exported when the app never ran');
+  Check(ContainsStr(TFile.ReadAllText(RegistryFile('prelaunch'), TEncoding.Unicode),
+    Portable), 'Cleanup safety: a pre-launch failure keeps the portable registry');
+
+  // 2. A failed export keeps the app's values on the host until a retry.
+  NewFakes;
+  RegOps.AddKey(Key);
+  RegOps.FailDataExport := True;
+  Check(RunApp('noexport') = '', 'Cleanup safety: the run survives a failed export');
+  Check((Calls('delete:' + Key) = 1) and (RestoreImports = 0),
+    'Cleanup safety: a failed export neither clears nor restores the key');
+  Check(not HostOps.PathExists(HostPath('noexport')),
+    'Cleanup safety: a failed export still removes the junction');
+  Check(TransactionDir('noexport') <> '',
+    'Cleanup safety: a failed export keeps the transaction');
+  Journal.RecoverPendingCleanups;
+  Check((RestoreImports = 0) and (TransactionDir('noexport') <> ''),
+    'Cleanup safety: recovery keeps the key while the export still fails');
+  RegOps.FailDataExport := False;
+  Journal.RecoverPendingCleanups;
+  Check((Calls('export:' + Key) = 2) and (RestoreImports = 1) and
+    (TransactionDir('noexport') = ''),
+    'Cleanup safety: a later recovery exports, restores and completes');
+
+  // 3. Same, for a key the host did not have: nothing to restore must not be
+  // mistaken for nothing left to do.
+  NewFakes;
+  RegOps.FailDataExport := True;
+  RunApp('noexportnew');
+  Check(RegOps.KeyExists(Key) and (TransactionDir('noexportnew') <> ''),
+    'Cleanup safety: a failed export keeps a key the host did not have');
+  RegOps.FailDataExport := False;
+  Journal.RecoverPendingCleanups;
+  Check((not RegOps.KeyExists(Key)) and (TransactionDir('noexportnew') = ''),
+    'Cleanup safety: recovery then removes it and completes');
+
+  // 4. Recovery after a partial cleanup must not export the restored host key.
+  NewFakes;
+  RegOps.AddKey(Key);
+  HostOps.FailDelete := True;
+  RunApp('partial');
+  Check((RestoreImports = 1) and (TransactionDir('partial') <> ''),
+    'Cleanup safety: a stuck junction leaves the restored transaction open');
+  Check(ContainsStr(JournalText('partial'), PortappixExportDone),
+    'Cleanup safety: the journal records that the export is saved');
+  var Saved := TFile.ReadAllText(RegistryFile('partial'), TEncoding.Unicode);
+  Journal.RecoverPendingCleanups;
+  HostOps.FailDelete := False;
+  Journal.RecoverPendingCleanups;
+  Check(Calls('export:' + Key) = 2, // host backup + the one data export
+    'Cleanup safety: recovery never exports the restored host key');
+  Check(TFile.ReadAllText(RegistryFile('partial'), TEncoding.Unicode) = Saved,
+    'Cleanup safety: recovery leaves the portable registry as saved');
+  Check(TransactionDir('partial') = '',
+    'Cleanup safety: the partial cleanup completes once the junction goes');
+
+  // 5. The same guard for a journal written before the marker existed.
+  NewFakes;
+  RegOps.AddKey(Key);
+  var TxId := TPortappixTransaction.NewTxId('oldjournal');
+  var TxDir := TPath.Combine(Journal.TransactionsDirectory, TxId);
+  var DataDir := TPath.Combine(Root, 'Data\oldjournal');
+  ForceDirectories(TxDir);
+  ForceDirectories(DataDir);
+  var BackupFile := TPath.Combine(TxDir, 'registry_backup_0.reg');
+  TFile.WriteAllText(BackupFile, RegistryFileHeader + sLineBreak, TEncoding.Unicode);
+  var Store := TPortappixJournalStore.Create;
+  try
+    var Old: IPortappixTransaction := TPortappixTransaction.Create(Store, TxDir,
+      TxId, 'oldjournal', Now, txCleaning, DataDir, False);
+    Old.RecordOperation(TPortappixTransaction.MakeOperation(
+      okRegistryBackup, '', '', BackupFile, Key));
+    Old.MarkOperation(0, opDone);
+    Old.RecordOperation(TPortappixTransaction.MakeOperation(
+      okRegistryDelete, '', '', BackupFile, Key));
+    Old.MarkOperation(1, opRestored);
+    Old := nil;
+    Journal.RecoverPendingCleanups;
+  finally
+    Store.Free;
+  end;
+  Check((Calls('export:' + Key) = 0) and not TDirectory.Exists(TxDir),
+    'Cleanup safety: an older journal with a restored key is not re-exported');
+  JournalRef := nil;
 end;
 
 procedure TestUnownedJunctionReviewExperience(const ARoot: string);
@@ -8970,6 +9186,7 @@ begin
     RunTest('TestRegistryOrdering', procedure begin TestRegistryOrdering(Root); end);
     RunTest('TestRegTimeoutAndRecovery', procedure begin TestRegTimeoutAndRecovery(Root); end);
     RunTest('TestRecoveryRegistryFailureSafety', procedure begin TestRecoveryRegistryFailureSafety(Root); end);
+    RunTest('TestCleanupDataSafety', procedure begin TestCleanupDataSafety(Root); end);
     RunTest('TestUnownedJunctionReviewExperience', procedure begin TestUnownedJunctionReviewExperience(Root); end);
     RunTest('TestTraceNoiseFilter', procedure begin TestTraceNoiseFilter; end);
     RunTest('TestTraceSnapshotAndDiff', procedure begin TestTraceSnapshotAndDiff(Root); end);

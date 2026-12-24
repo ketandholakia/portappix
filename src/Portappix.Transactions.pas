@@ -62,6 +62,20 @@ const
   PortappixOwnershipField = 'junctionOwnership';
   PortappixOwnershipFieldIdentity = 'identity';
 
+  // Optional top-level schema-2 journal field: whether the live registry keys
+  // still have to be saved to Data\<id>\registry.reg. It is what stops the
+  // cleanup and recovery paths from exporting at the wrong time:
+  //   'notNeeded'  the app has not been launched, so the keys are not its data
+  //   'pending'    the app was launched; export before restoring any host key
+  //   'done'       the export is saved; never export again, because the keys
+  //                may already hold the host's own values
+  // Journals written before this field existed are judged from their state and
+  // operations (see TPortappixTransaction.PortableExportDue).
+  PortappixExportField = 'portableExport';
+  PortappixExportNotNeeded = 'notNeeded';
+  PortappixExportPending = 'pending';
+  PortappixExportDone = 'done';
+
 type
   EPortappixTransactionError = class(Exception);
   EPortappixSimulatedCrash = class(Exception);
@@ -170,6 +184,8 @@ type
     // for Phase 2/legacy journals (junction removals may then fall back to
     // the documented strict target+tag match).
     FJunctionOwnership: string;
+    // One of the PortappixExport* values; empty when the journal has none.
+    FPortableExport: string;
     FOnLog: TProc<string>;
     FOperations: TList<TPortappixTxOperation>;
     // Legacy schema-1 payload (only when FLegacy = True); recovery applies
@@ -210,6 +226,17 @@ type
     // target+tag compatibility behavior; unknown field values are rejected
     // at parse time, so this can never silently degrade to legacy.
     function IdentityOwnershipRequired: Boolean;
+    // Starts recording the export status; call before the first Persist of a
+    // new transaction. Moving to 'running' then marks the export pending.
+    procedure TrackPortableExport;
+    // True when the live registry keys must be saved before any host key is
+    // restored.
+    function PortableExportDue: Boolean;
+    // Durably records that the export is saved. Raises when that cannot be
+    // persisted, and the caller must then leave the host keys alone.
+    procedure MarkPortableExportDone;
+    // The distinct registry keys this transaction has operations for.
+    function RegistryKeys: TArray<string>;
     function ToJson: string;
     procedure Persist;
     procedure ApplyState(const ATarget: TPortappixTxState);
@@ -274,6 +301,7 @@ type
     // Provenance of this journal ('identity' = Phase 3; '' = Phase 2/
     // migrated legacy). Parsed from the journal and persisted as-is.
     property JunctionOwnership: string read FJunctionOwnership;
+    property PortableExport: string read FPortableExport;
     property LegacyKeys: TArray<string> read FLegacyKeys;
     property LegacyJunctions: TArray<string> read FLegacyJunctions;
     property LastError: string read FLastError;
@@ -358,6 +386,7 @@ type
     FOnLog: TProc<string>;
     FLastError: string;
     FManualFailure: Boolean;
+    FKeepRegistry: Boolean;
     procedure Log(const AMessage: string);
     function Manual(const ATx: TPortappixTransaction;
       const AMessage: string): TUndoOutcome;
@@ -392,6 +421,10 @@ type
     function ReconcileTransaction(const ATx: TPortappixTransaction): Boolean;
     property LastError: string read FLastError;
     property ManualFailure: Boolean read FManualFailure;
+    // Set when the portable registry could not be saved: junctions and host
+    // directories are still restored, but every registry operation is left
+    // unresolved so the app's values stay on the host until a later export.
+    property KeepRegistry: Boolean read FKeepRegistry write FKeepRegistry;
   end;
 
 procedure CheckCrashPoint(const APoint: string);
@@ -840,6 +873,8 @@ begin
     // the field are positively identified as Phase 2 legacy on load.
     if FJunctionOwnership <> '' then
       Root.AddPair(PortappixOwnershipField, FJunctionOwnership);
+    if FPortableExport <> '' then
+      Root.AddPair(PortappixExportField, FPortableExport);
     if FLegacy then
     begin
       // The legacy payload must survive persistence; recovery applies the
@@ -892,6 +927,8 @@ var
   LegacyValue, LastErrorValue: TJSONValue;
   JunctionOwnershipValue: TJSONValue;
   JunctionOwnership: string;
+  ExportValue: TJSONValue;
+  PortableExport: string;
   LegacyKeysValue, LegacyJunctionsValue: TJSONValue;
   LegacyEntry: TJSONValue;
   KeysList, JunctionsList: TList<string>;
@@ -986,6 +1023,22 @@ begin
       else
         JunctionOwnership := '';
 
+      // Optional, but an unrecognized value fails closed: guessing could
+      // export the host's values over the portable registry.
+      PortableExport := '';
+      ExportValue := RootObject.GetValue(PortappixExportField);
+      if ExportValue <> nil then
+      begin
+        if ExportValue is TJSONString then
+          PortableExport := TJSONString(ExportValue).Value;
+        if (PortableExport <> PortappixExportNotNeeded) and
+           (PortableExport <> PortappixExportPending) and
+           (PortableExport <> PortappixExportDone) then
+          raise EPortappixTransactionError.CreateFmt(
+            'Transaction "%s" has an invalid "%s" value.',
+            [TxId, PortappixExportField]);
+      end;
+
       if (LegacyValue is TJSONBool) and TJSONBool(LegacyValue).AsBoolean then
       begin
         LegacyKeysValue := RootObject.GetValue('legacyKeys');
@@ -1021,6 +1074,7 @@ begin
       FCreatedAt := CreatedAt;
       FLegacy := (LegacyValue is TJSONBool) and TJSONBool(LegacyValue).AsBoolean;
       FJunctionOwnership := JunctionOwnership;
+      FPortableExport := PortableExport;
       FLegacyKeys := LegacyKeys;
       FLegacyJunctions := LegacyJunctions;
       FLastError := LastErrorValue.Value;
@@ -1291,6 +1345,61 @@ begin
   Result := SameText(FJunctionOwnership, PortappixOwnershipFieldIdentity);
 end;
 
+procedure TPortappixTransaction.TrackPortableExport;
+begin
+  FPortableExport := PortappixExportNotNeeded;
+end;
+
+function TPortappixTransaction.PortableExportDue: Boolean;
+var
+  Operation: TPortappixTxOperation;
+begin
+  if FPortableExport <> '' then
+    Exit(FPortableExport = PortappixExportPending);
+
+  // A journal without the marker: the app may have run only from 'running'
+  // on, and once any registry operation has been restored the live keys may
+  // hold the host's values again.
+  if not (FState in [txRunning, txCleaning]) then
+    Exit(False);
+  for Operation in FOperations do
+    if (Operation.Kind in [okRegistryBackup, okRegistryDelete, okRegistryRestore]) and
+       (Operation.Status = opRestored) then
+      Exit(False);
+  Result := True;
+end;
+
+procedure TPortappixTransaction.MarkPortableExportDone;
+var
+  Previous: string;
+begin
+  Previous := FPortableExport;
+  FPortableExport := PortappixExportDone;
+  try
+    Persist;
+  except
+    FPortableExport := Previous;
+    raise;
+  end;
+end;
+
+function TPortappixTransaction.RegistryKeys: TArray<string>;
+var
+  Keys: TList<string>;
+  Operation: TPortappixTxOperation;
+begin
+  Keys := TList<string>.Create;
+  try
+    for Operation in FOperations do
+      if (Operation.Kind in [okRegistryBackup, okRegistryDelete]) and
+         (Operation.RegistryKey <> '') and not Keys.Contains(Operation.RegistryKey) then
+        Keys.Add(Operation.RegistryKey);
+    Result := Keys.ToArray;
+  finally
+    Keys.Free;
+  end;
+end;
+
 function TPortappixTransaction.GetTxId: string;
 begin
   Result := FTxId;
@@ -1321,6 +1430,9 @@ procedure TPortappixTransaction.ApplyState(const ATarget: TPortappixTxState);
 begin
   CheckTransition(ATarget);
   FState := ATarget;
+  // Persisted in the same write as 'running', before the app can write.
+  if (ATarget = txRunning) and (FPortableExport <> '') then
+    FPortableExport := PortappixExportPending;
   Persist;
   CheckCrashPoint('state:' + StateToString(FState));
 end;
@@ -1902,6 +2014,14 @@ begin
       [Index, TPortappixTransaction.OpKindToString(Op.Kind), TPortappixTransaction.OpStatusToString(Op.Status)]));
     if Op.Status = opRestored then
       Continue;
+    if FKeepRegistry and
+       (Op.Kind in [okRegistryBackup, okRegistryDelete, okRegistryRestore]) then
+    begin
+      Result := False;
+      if FLastError = '' then
+        FLastError := 'the portable registry has not been saved yet';
+      Continue;
+    end;
     if (Op.Status = opAbsent) and (Op.Kind <> okRegistryBackup) then
       Continue;
     case Op.Kind of
