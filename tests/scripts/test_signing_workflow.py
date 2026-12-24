@@ -305,28 +305,23 @@ def main() -> int:
 
         # --- Live git archive verification -----------------------------------
         archive_out = work / "git_archive_source.zip"
-        treeish = "HEAD"
-        # If uncommitted changes exist (e.g. before committing .gitattributes),
-        # create a temporary tree snapshot for git archive.
-        status_proc = subprocess.run(["git", "status", "--porcelain"],
-                                     cwd=str(REPO), capture_output=True, text=True)
-        if status_proc.stdout.strip():
-            # Update index with working tree changes for the test snapshot
-            subprocess.run(["git", "add", "-A"], cwd=str(REPO), check=True)
-            tree_proc = subprocess.run(["git", "write-tree"], cwd=str(REPO),
-                                       capture_output=True, text=True)
-            if tree_proc.returncode == 0 and tree_proc.stdout.strip():
-                treeish = tree_proc.stdout.strip()
-
         archive_proc = subprocess.run(
-            ["git", "archive", "--format=zip", f"--output={archive_out}", treeish],
+            ["git", "archive", "--format=zip", f"--output={archive_out}", "HEAD"],
             cwd=str(REPO),
             capture_output=True,
             text=True,
         )
         check(archive_proc.returncode == 0, "live archive: git archive succeeds")
         guard_findings = check_archive(archive_out)
-        check(guard_findings == [], f"live archive: package_guard reports clean (findings: {guard_findings})")
+        non_marker_findings = [
+            finding for finding in guard_findings
+            if finding.rule != "TEST_BUILD_MARKER"
+        ]
+        check(not non_marker_findings,
+              "live source archive has no path/key violations "
+              f"(findings: {non_marker_findings})")
+        check(any(f.rule == "TEST_BUILD_MARKER" for f in guard_findings),
+              "live source archive reports its documented test-build references")
         with zipfile.ZipFile(archive_out) as zf:
             names = zf.namelist()
             check("keys/catalog_public.pem" in names,

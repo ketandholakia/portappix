@@ -8,6 +8,7 @@ uses
   System.StrUtils,
   System.Classes,
   System.IOUtils,
+  System.DateUtils,
   System.Hash;
 
 const
@@ -26,6 +27,11 @@ function TextStartsWith(const AValue, APrefix: string): Boolean;
 function TextEndsWith(const AValue, ASuffix: string): Boolean;
 function IsPathUnder(const APath, ARootPath: string): Boolean;
 function IsZipSlip(const ABaseDir, AEntryName: string): Boolean;
+/// Validates an RFC3339 timestamp against a maximum age. Returns False (with
+/// AError) when the value is missing, unparsable, older than AMaxAgeDays, or
+/// more than a day in the future. Used for signed artifact freshness.
+function IsWithinMaxAge(const ARfc3339: string; AMaxAgeDays: Integer;
+  const AArtifactName: string; out AError: string): Boolean;
 function Sha256File(const AFileName: string): string;
 function Sha256Handle(const AHandle: THandle): string;
 function Sha256Bytes(const AData: TBytes): string;
@@ -95,9 +101,9 @@ begin
     Exit(True);
   if (Length(APath) >= 2) and (APath[2] = ':') then
     Exit(False);
-  if (Length(APath) >= 2) and (APath[1] = '\') and (APath[2] = '\') then
-    Exit(False);
-  if APath[1] = '\' then
+  // A leading delimiter (either spelling) is rooted, never relative: this
+  // covers "\x", "\\server\share" and "/x", "//server/share" alike.
+  if (APath[1] = '\') or (APath[1] = '/') then
     Exit(False);
   Result := True;
 end;
@@ -194,6 +200,12 @@ begin
   for var Character in AValue do
     if (Character < ' ') or CharInSet(Character, InvalidCharacters) then
       Exit(False);
+
+  // Windows silently strips trailing dots and spaces from file and directory
+  // names, so "evil." and "evil " would alias "evil" after creation. Reject
+  // them instead of accepting a second spelling of an existing name.
+  if (AValue[Length(AValue)] = '.') or (AValue[Length(AValue)] = ' ') then
+    Exit(False);
 end;
 
 function TextStartsWith(const AValue, APrefix: string): Boolean;
@@ -240,6 +252,47 @@ begin
   BasePath := IncludeTrailingPathDelimiter(TPath.GetFullPath(ABaseDir));
   FullPath := TPath.GetFullPath(TPath.Combine(ABaseDir, AEntryName));
   Result := not TextStartsWith(FullPath, BasePath);
+end;
+
+function IsWithinMaxAge(const ARfc3339: string; AMaxAgeDays: Integer;
+  const AArtifactName: string; out AError: string): Boolean;
+var
+  Timestamp: TDateTime;
+  AgeDays: Int64;
+begin
+  AError := '';
+  Result := False;
+  if ARfc3339.Trim = '' then
+  begin
+    AError := Format('%s is missing its timestamp; freshness cannot be verified.',
+      [AArtifactName]);
+    Exit;
+  end;
+
+  try
+    // RFC3339 is ISO8601 with a mandatory offset; the RTL parser accepts the
+    // trailing Z form used by the release tooling.
+    Timestamp := ISO8601ToDate(ARfc3339.Trim, True);
+  except
+    AError := Format('%s has an invalid RFC3339 timestamp: "%s".',
+      [AArtifactName, ARfc3339]);
+    Exit;
+  end;
+
+  AgeDays := Trunc(Now - Timestamp);
+  if AgeDays > AMaxAgeDays then
+  begin
+    AError := Format('%s is stale: its timestamp is %d days old (the limit is %d days).',
+      [AArtifactName, AgeDays, AMaxAgeDays]);
+    Exit;
+  end;
+  if AgeDays < -1 then
+  begin
+    AError := Format('%s is dated %d days in the future; refusing it.',
+      [AArtifactName, -AgeDays]);
+    Exit;
+  end;
+  Result := True;
 end;
 
 function BytesToHexString(const AData: TBytes): string;

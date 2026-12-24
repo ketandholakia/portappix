@@ -20,6 +20,9 @@ unit Portappix.Runner;
     -> hostStateChanging -> hostStateChanged -> running
     (app runs) -> cleaning: portable export, then reverse reconciliation
     -> completed (transaction directory removed)
+  A failure at any step, before or after the launch, runs that same cleanup.
+  If the portable export fails, junctions and host directories are still
+  restored but the host registry keys and the transaction are kept for retry.
   If the journal cannot be persisted at any point, the host mutation does
   not proceed.
 }
@@ -99,7 +102,6 @@ type
     function BuildEnvironmentBlock: string;
     function LaunchProcess(const AEnvironmentBlock: string): Cardinal;
     procedure ImportPortableRegistry;
-    function ExportPortableRegistry: Boolean;
     function RegistryKeyExists(const AKey: string): Boolean;
     function GetPortableRegistryFile: string;
     // Transactional phases.
@@ -110,6 +112,7 @@ type
       const AHostPath, ATargetPath: string);
     procedure DeleteHostKeysJournaled(const ATx: IPortappixTransaction);
     procedure CleanupTransaction(const ATx: IPortappixTransaction);
+    procedure ValidateJunctionHostForMutation(const AHostPath: string);
   public
     constructor Create(const AManifestPath: string; const ARootPath: string = '');
       overload;
@@ -142,10 +145,19 @@ function ExportKeysToRegistryFile(const AOps: IPortappixRegistryOps;
   const AKeys: TArray<string>; const ADataDir: string;
   const ALog: TProc<string> = nil): Boolean;
 
+/// Saves the transaction's live registry keys to registry.reg when that is
+/// still due, and durably records it. Both cleanup and recovery call this
+/// before restoring any host key. Returns False when the data is not saved;
+/// the caller must then leave the host keys as they are.
+function CapturePortableRegistry(const ATx: TPortappixTransaction;
+  const AOps: IPortappixRegistryOps; const ALog: TProc<string> = nil): Boolean;
+
 implementation
 
 const
   ERROR_ELEVATION_REQUIRED = 740;
+  // GetExitCodeProcess returns this while the process still runs.
+  StillActiveExitCode = 259;
 
 function GetHostEnvironment: TDictionary<string, string>;
 var
@@ -278,6 +290,25 @@ begin
         end;
     TemporaryFiles.Free;
     ExportedFiles.Free;
+  end;
+end;
+
+function CapturePortableRegistry(const ATx: TPortappixTransaction;
+  const AOps: IPortappixRegistryOps; const ALog: TProc<string>): Boolean;
+begin
+  if not ATx.PortableExportDue then
+    Exit(True);
+
+  try
+    Result := ExportKeysToRegistryFile(AOps, ATx.RegistryKeys, ATx.DataDir, ALog);
+    if Result then
+      ATx.MarkPortableExportDone;
+  except
+    on E: Exception do
+    begin
+      Result := False;
+      CleanupLog(ALog, 'Failed to export the portable registry: ' + E.Message);
+    end;
   end;
 end;
 
@@ -501,43 +532,56 @@ begin
   Transaction := FJournal.BeginTransaction(FManifest.Id);
   Log(Format('Transaction %s started for "%s".', [Transaction.GetTxId, FManifest.Id]));
 
+  // From here every way out, including a failure before the launch, restores
+  // the host. The one exception is a simulated crash (test builds), which
+  // stands for a process that died and so must run nothing further.
+  var Crashed := False;
   try
-    PrepareDataDirectories;
-      // Record which data schema version last wrote here (used by update
-      // downgrade protection). A declared dataVersion of 0 writes nothing.
+    try
       try
-        TPortappixManifest.WriteDataVersion(FDataDir, FManifest.Id, FManifest.DataVersion);
-      except
-        on E: Exception do
-          Log('Unable to record the data version: ' + E.Message);
-      end;
-      BuildEnvironment;
-      EnvironmentBlock := BuildEnvironmentBlock;
+        PrepareDataDirectories;
+        // Record which data schema version last wrote here (used by update
+        // downgrade protection). A declared dataVersion of 0 writes nothing.
+        try
+          TPortappixManifest.WriteDataVersion(FDataDir, FManifest.Id, FManifest.DataVersion);
+        except
+          on E: Exception do
+            Log('Unable to record the data version: ' + E.Message);
+        end;
+        BuildEnvironment;
+        EnvironmentBlock := BuildEnvironmentBlock;
 
-      // Phase 1 (prepared): make host paths safe and back them up. Each
-      // operation is durably recorded before it is performed.
-      for Pair in FJunctions do
-        PrepareJunctionHost(Transaction, Pair.Key, Pair.Value);
-      for Key in FRegistryKeys do
-        BackupRegistryKey(Transaction, Key);
-      Transaction.SetState(txHostBackupComplete);
+        // Phase 1 (prepared): make host paths safe and back them up. Each
+        // operation is durably recorded before it is performed.
+        for Pair in FJunctions do
+          PrepareJunctionHost(Transaction, Pair.Key, Pair.Value);
+        for Key in FRegistryKeys do
+          BackupRegistryKey(Transaction, Key);
+        Transaction.SetState(txHostBackupComplete);
 
-      // Phase 2 (hostStateChanging): the destructive mutations.
-      Transaction.SetState(txHostStateChanging);
-      for Pair in FJunctions do
-        CreateJunctionJournaled(Transaction, Pair.Key, Pair.Value);
-      DeleteHostKeysJournaled(Transaction);
-      ImportPortableRegistry;
+        // Phase 2 (hostStateChanging): the destructive mutations.
+        Transaction.SetState(txHostStateChanging);
+        for Pair in FJunctions do
+          CreateJunctionJournaled(Transaction, Pair.Key, Pair.Value);
+        DeleteHostKeysJournaled(Transaction);
+        ImportPortableRegistry;
 
-      Transaction.SetState(txHostStateChanged);
-      Transaction.SetState(txRunning);
+        Transaction.SetState(txHostStateChanged);
+        Transaction.SetState(txRunning);
 
-      Log(Format('Launching "%s".', [FExePath]));
-      try
+        Log(Format('Launching "%s".', [FExePath]));
         FExitCode := LaunchProcess(EnvironmentBlock);
-      finally
-        CleanupTransaction(Transaction);
+      except
+        on EPortappixSimulatedCrash do
+        begin
+          Crashed := True;
+          raise;
+        end;
       end;
+    finally
+      if not Crashed then
+        CleanupTransaction(Transaction);
+    end;
   except
     on E: Exception do
     begin
@@ -597,6 +641,13 @@ begin
       TargetPath := TPath.GetFullPath(TargetPath);
     TargetPath := TrimTrailingPathDelimiter(TargetPath);
 
+    // Mirror the recovery-side rule (IsCanonicalPathUnder): whatever the
+    // manifest spelled, the resolved target must stay inside Data\<id>.
+    if not IsPathUnder(TargetPath, FDataDir) then
+      raise EPortappixRunnerError.CreateFmt(
+        'Junction target "%s" resolves outside the portable data directory "%s".',
+        [TargetPath, FDataDir]);
+
     if SameText(HostPath, TargetPath) then
       raise EPortappixRunnerError.CreateFmt(
         'Junction host and target must be different: "%s".', [HostPath]);
@@ -626,6 +677,22 @@ begin
     ForceDirectories(Pair.Value);
 end;
 
+procedure TPortableAppRunner.ValidateJunctionHostForMutation(
+  const AHostPath: string);
+var
+  Policy: TPolicyResult;
+begin
+  Policy := TPolicyResult.Create;
+  try
+    if not TPortappixPolicy.ValidateJunctionHost(AHostPath, Policy) then
+      raise EPortappixPolicyError.CreateFmt(
+        'Junction host "%s" failed policy validation before mutation.%s%s',
+        [AHostPath, sLineBreak, Policy.Summary]);
+  finally
+    Policy.Free;
+  end;
+end;
+
 procedure TPortableAppRunner.PrepareJunctionHost(
   const ATx: IPortappixTransaction; const AHostPath, ATargetPath: string);
 var
@@ -634,6 +701,7 @@ var
   Index: Integer;
   Inspection: TPortappixPathInspection;
 begin
+  ValidateJunctionHostForMutation(AHostPath);
   BackupPath := HostJunctionBackupPath(AHostPath);
 
   if FHostPathOps.PathExists(BackupPath) then
@@ -773,6 +841,7 @@ var
   Inspection: TPortappixPathInspection;
   ExpectedOriginal: string;
 begin
+  ValidateJunctionHostForMutation(AHostPath);
   ForceDirectories(TPath.GetDirectoryName(AHostPath));
   ForceDirectories(ATargetPath);
 
@@ -866,22 +935,20 @@ begin
   end;
 
   // Capture what the app wrote (portable data) BEFORE undoing host state.
-  ExportSucceeded := False;
-  try
-    ExportSucceeded := ExportPortableRegistry;
-  except
-    on E: Exception do
-      Log('Failed to export the portable registry: ' + E.Message);
-  end;
+  // Nothing is exported when the app was never launched.
+  // The hard casts are safe: the interface reference held by Run keeps the
+  // transaction object alive for the whole run.
+  ExportSucceeded := CapturePortableRegistry(TPortappixTransaction(ATx),
+    FRegistryOps, FOnLog);
   if not ExportSucceeded then
     Log('Host registry keys were left in place because the portable registry ' +
-      'could not be saved.');
+      'could not be saved; recovery will retry (restart the launcher or run ' +
+      '--recover).');
 
   // Undo every recorded operation in reverse order (idempotent, verified).
-  // The hard cast is safe: the interface reference held by Run keeps the
-  // transaction object alive for the whole run.
   Reconciler := TPortappixTransactionReconciler.Create(FRegistryOps, FHostPathOps, FOnLog);
   try
+    Reconciler.KeepRegistry := not ExportSucceeded;
     try
       if not Reconciler.ReconcileTransaction(TPortappixTransaction(ATx)) then
         Log('Cleanup incomplete: ' + Reconciler.LastError);
@@ -895,7 +962,9 @@ begin
     Reconciler.Free;
   end;
 
-  if ATx.AllOperationsResolved then
+  // A backup of a key that did not exist counts as resolved, so a failed
+  // export has to block completion on its own.
+  if ExportSucceeded and ATx.AllOperationsResolved then
   begin
     try
       ATx.CompleteAndRemove;
@@ -929,11 +998,6 @@ begin
   Log('Importing portable registry: ' + RegistryFile);
   if not FRegistryOps.ImportFile(RegistryFile) then
     raise EPortappixRunnerError.CreateFmt('reg.exe import failed for "%s".', [RegistryFile]);
-end;
-
-function TPortableAppRunner.ExportPortableRegistry: Boolean;
-begin
-  Result := ExportKeysToRegistryFile(FRegistryOps, FRegistryKeys, FDataDir, FOnLog);
 end;
 
 procedure TPortableAppRunner.BuildEnvironment;
@@ -1028,6 +1092,8 @@ var
   LastError: DWORD;
   Job: TPortappixJob;
   Created: Boolean;
+  Assigned: Boolean;
+  WaitError: string;
 begin
   FillChar(StartupInfo, SizeOf(StartupInfo), 0);
   StartupInfo.cb := SizeOf(StartupInfo);
@@ -1063,27 +1129,30 @@ begin
     end;
 
     try
+      // The Assigned flag — not Job.IsValid — decides how we wait: a valid
+      // job object that never received the process is EMPTY and drains
+      // instantly, which would let cleanup run under a live application.
+      Assigned := Job.IsValid and Job.AssignProcess(ProcessInfo.hProcess);
       if not Job.IsValid then
         Log('Job objects are not available; waiting for the main process only.')
-      else if not Job.AssignProcess(ProcessInfo.hProcess) then
-        Log('Unable to assign the process to a job object; waiting for the main process only.');
+      else if not Assigned then
+        Log('Unable to assign the process to a job object; waiting for the main process only.')
+      else
+        Log('Process assigned to a job object; waiting for the process tree.');
 
       if ResumeThread(ProcessInfo.hThread) = Cardinal(-1) then
-        raise EPortappixRunnerError.CreateFmt('Unable to resume "%s": %s',
-          [FExePath, SysErrorMessage(Integer(GetLastError))]);
-
-      if Job.IsValid then
-      begin
-        if not Job.WaitForEmpty(INFINITE) then
-          raise EPortappixRunnerError.CreateFmt(
-            'Unable to wait for the process tree of "%s" to exit.', [FExePath]);
-      end
-      else if WaitForSingleObject(ProcessInfo.hProcess, INFINITE) <> WAIT_OBJECT_0 then
       begin
         LastError := GetLastError;
-        raise EPortappixRunnerError.CreateFmt('Failed while waiting for "%s": %s',
+        // A suspended process that cannot be resumed would linger forever;
+        // terminate it before failing (the finally closes its handles).
+        TerminateProcess(ProcessInfo.hProcess, 1);
+        raise EPortappixRunnerError.CreateFmt('Unable to resume "%s": %s',
           [FExePath, SysErrorMessage(Integer(LastError))]);
       end;
+
+      if not WaitForLaunchedProcess(ProcessInfo.hProcess, Job, Assigned, WaitError) then
+        raise EPortappixRunnerError.CreateFmt(
+          'Unable to wait for "%s" to exit: %s', [FExePath, WaitError]);
 
       if not GetExitCodeProcess(ProcessInfo.hProcess, ProcessExitCode) then
       begin
@@ -1091,6 +1160,13 @@ begin
         raise EPortappixRunnerError.CreateFmt('Unable to read the exit code for "%s": %s',
           [FExePath, SysErrorMessage(Integer(LastError))]);
       end;
+
+      // A successful wait means the process exited; STILL_ACTIVE here would
+      // mean the wait did not cover it, so refuse instead of reporting 259.
+      if ProcessExitCode = StillActiveExitCode then
+        raise EPortappixRunnerError.CreateFmt(
+          'Unable to read the exit code for "%s": the process is still active after the wait.',
+          [FExePath]);
 
       Result := ProcessExitCode;
     finally

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "appdatawriter",
+  "name": "Fake AppData Writer",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "appdatawriter.exe",
+  "env": {
+    "APPDATA": "{data}\\AppData",
+    "LOCALAPPDATA": "{data}\\LocalAppData",
+    "TEMP": "{data}\\Temp",
+    "TMP": "{data}\\Temp"
+  },
+  "registry": [],
+  "junctions": {}
+}

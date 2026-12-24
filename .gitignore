@@ -35,6 +35,11 @@ run_state.json
 run_state.json.tmp
 run_state.json.bad
 run_state.json.legacy
+# The rules above are unanchored on purpose: a launcher root can be anywhere
+# (repo root, src\, src\Win32\<config>\, bin\). On Windows they also match
+# tests\suite\apps case-insensitively, which holds the compatibility-suite
+# manifests (app.json) that gates 2 and 5 need, so re-include that folder.
+!tests/suite/apps/
 
 # Signing material (private keys must never be committed; keys/ used to hold
 # the rotated private key. The one deliberate exception is the trusted public

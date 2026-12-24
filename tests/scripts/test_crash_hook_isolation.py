@@ -22,8 +22,7 @@ and test_signing_workflow.py (no test framework). Covers:
        launcher, and a staging folder without Launcher.exe, producing no
        package artifacts on failure. A full production-like release run
        still succeeds end to end.
-  8.   The existing test_signing_workflow.py regression suite still passes
-       (24/24 baseline).
+  8.   The existing test_signing_workflow.py regression suite still passes.
 
 By default the launcher artifacts are found in the fresh %TEMP% build dirs
 produced by the Phase 4A build step (p4a-prod-w32-*, p4a-test-w64-*, ...).
@@ -348,6 +347,13 @@ def main(argv: list[str] | None = None) -> int:
               "guard rejects an unreadable launcher (directory path)")
 
         # Full release run with a production-like synthetic launcher.
+        for path in staging.iterdir():
+            if path == good:
+                continue
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
         key = root / "key.pem"
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec

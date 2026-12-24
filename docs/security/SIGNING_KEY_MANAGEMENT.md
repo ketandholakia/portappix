@@ -94,9 +94,18 @@ Behaviour (implemented in `scripts/sign_catalog.py`):
 
 ## 6. Signature verification procedure
 
+- **Domain separation (round 2, R32):** the signed digest is
+  `SHA-256(domain || content)` where the domain is `portappix/catalog/v1` or
+  `portappix/releases/v1` followed by a newline. A signature made for one
+  artifact type does not verify for the other. The Python tooling selects the
+  domain with `sign_catalog.py --domain catalog|releases`; `make_release.py`
+  always uses the releases domain. Signatures produced before this change
+  (over raw bytes) are refused: production `catalog.json` and `releases.json`
+  must be re-signed and republished (see
+  `docs/audit/REMEDIATION_ROUND_2_REPORT.md`).
 - **Application:** the launcher verifies every catalog and `releases.json`
   with the embedded public key via CNG (`Portappix.Signature.VerifySignature` /
-  `VerifySignatureForCatalog`). Specifically:
+  `VerifySignatureForCatalog` / `VerifySignatureForReleases`). Specifically:
   - **`releases.json` (self-update):** `DownloadReleases` in `Portappix.Update.pas`
     unconditionally requires and verifies the release signature (`<url>.sig`)
     against the embedded public key. There is no developer flag, command-line

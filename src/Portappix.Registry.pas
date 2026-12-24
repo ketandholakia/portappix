@@ -49,6 +49,11 @@ function NormalizeRegistryPath(const APath: string): string;
 function MergeRegistryFiles(const AFiles: TArray<string>;
   const ADestination: string): Boolean;
 function IsSafeRegistryVendor(const AVendor: string): Boolean;
+/// Registry key names are not file names: "*" and ":" are legal there, and
+/// trailing dots/spaces are legal too. Only the structural characters are
+/// forbidden (backslash, control characters), the double quote (keys reach
+/// reg.exe on a command line), plus empty names.
+function IsSafeRegistryKeyComponent(const AValue: string): Boolean;
 function ValidateRegistryKeyDepthAndVendor(const AKey: string; out AError: string): Boolean;
 
 implementation
@@ -150,6 +155,16 @@ end;
 
 function TPortappixRegistryOps.Quote(const AValue: string): string;
 begin
+  // reg.exe receives its arguments through one command line. A double quote
+  // inside a value would close the quoted argument and let the remainder be
+  // parsed as further reg.exe arguments, and a trailing backslash would escape
+  // the closing quote. Neither can be represented safely, so refuse both.
+  if AValue.IndexOf('"') >= 0 then
+    raise EPortappixRegistryError.CreateFmt(
+      'Refusing to pass a value containing a double quote to reg.exe: %s', [AValue]);
+  if AValue.EndsWith('\') then
+    raise EPortappixRegistryError.CreateFmt(
+      'Refusing to pass a value ending in a backslash to reg.exe: %s', [AValue]);
   Result := '"' + AValue + '"';
 end;
 
@@ -269,8 +284,9 @@ begin
 end;
 
 const
-  DeniedRegistryVendors: array[0..5] of string = (
-    'Microsoft', 'Classes', 'Policies', 'Windows', 'Windows NT', 'CurrentVersion');
+  DeniedRegistryVendors: array[0..6] of string = (
+    'Microsoft', 'Classes', 'Policies', 'Windows', 'Windows NT', 'CurrentVersion',
+    'Wow6432Node');
 
 function IsSafeRegistryVendor(const AVendor: string): Boolean;
 begin
@@ -278,6 +294,19 @@ begin
     if SameText(AVendor, Vendor) then
       Exit(False);
   Result := True;
+end;
+
+function IsSafeRegistryKeyComponent(const AValue: string): Boolean;
+begin
+  Result := AValue <> '';
+  if not Result then
+    Exit;
+  // '"' is legal in a registry key name, but keys are handed to reg.exe on a
+  // command line where a quote would split the argument; refuse it here so
+  // such a manifest fails policy instead of reaching reg.exe.
+  for var Character in AValue do
+    if (Character = '\') or (Character = '"') or (Character < ' ') then
+      Exit(False);
 end;
 
 function ValidateRegistryKeyDepthAndVendor(const AKey: string; out AError: string): Boolean;
@@ -317,7 +346,7 @@ begin
     Exit;
   end;
 
-  if not IsSafeFileComponent(Parts[1]) or not IsSafeFileComponent(Parts[2]) then
+  if not IsSafeRegistryKeyComponent(Parts[1]) or not IsSafeRegistryKeyComponent(Parts[2]) then
   begin
     AError := Format('Registry path "%s" contains an invalid vendor or app name.', [AKey]);
     Exit;
@@ -330,7 +359,7 @@ begin
   end;
 
   for Index := 1 to High(Parts) do
-    if (Parts[Index] = '') or not IsSafeFileComponent(Parts[Index]) then
+    if not IsSafeRegistryKeyComponent(Parts[Index]) then
     begin
       AError := Format('Registry path "%s" contains an invalid or empty component.', [AKey]);
       Exit;

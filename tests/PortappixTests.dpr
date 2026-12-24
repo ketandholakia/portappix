@@ -59,10 +59,16 @@ type
     FExportSucceeds: Boolean;
     FImportSucceeds: Boolean;
     FDeleteSucceeds: Boolean;
+    FFailDataExport: Boolean;
+    FFailImportName: string;
   public
     constructor Create;
     destructor Destroy; override;
     procedure AddKey(const AKey: string);
+    // Fails only the export into Data\<id>; host backups still succeed.
+    property FailDataExport: Boolean read FFailDataExport write FFailDataExport;
+    // Fails only the import of the file with this name.
+    property FailImportName: string read FFailImportName write FFailImportName;
     function KeyExists(const AKey: string): Boolean;
     function ExportKey(const AKey, AFileName: string): Boolean;
     function ImportFile(const AFileName: string): Boolean;
@@ -175,6 +181,30 @@ begin
   end;
 end;
 
+var
+  // Tests that ended in an unexpected exception; repeated in the summary so
+  // an abort is never lost among the PASS/FAIL lines.
+  AbortedTests: TStringList;
+
+/// Runs one test procedure in isolation: an exception that escapes it is
+/// recorded as a failure naming the test, and the run continues with the
+/// next test instead of terminating the whole suite.
+procedure RunTest(const ATestName: string; const AProc: TProc);
+begin
+  try
+    AProc();
+  except
+    on E: Exception do
+    begin
+      Inc(Failed);
+      Writeln(Format('FAIL: %s aborted by unexpected %s: %s',
+        [ATestName, E.ClassName, E.Message]));
+      if AbortedTests <> nil then
+        AbortedTests.Add(Format('%s (%s: %s)', [ATestName, E.ClassName, E.Message]));
+    end;
+  end;
+end;
+
 procedure ExpectException(const AProc: TProc; const AName: string);
 begin
   try
@@ -185,6 +215,26 @@ begin
       Check(True, AName);
   end;
 end;
+
+function RollbackTestKey(const AInstallationRoot: string): TBytes;
+begin
+{$IFDEF PORTAPPIX_TESTCRASH}
+  Result := GetRollbackKey;
+{$ELSE}
+  Result := GetInstallationRollbackKey(AInstallationRoot);
+{$ENDIF}
+end;
+
+{$IFNDEF PORTAPPIX_TESTCRASH}
+procedure CleanupRollbackTestKeys(const ATestRoot: string);
+var
+  KeyPath: string;
+begin
+  for KeyPath in TDirectory.GetFiles(ATestRoot, 'rollback_key.bin',
+    TSearchOption.soAllDirectories) do
+    TFile.Delete(KeyPath);
+end;
+{$ENDIF}
 
 function MakeTempRoot: string;
 begin
@@ -345,6 +395,102 @@ begin
     Result.Free;
   end;
 
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('/Users/x', Result),
+      'Policy rejects a slash-rooted junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('//server/share', Result),
+      'Policy rejects a slash-rooted UNC junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('D:\x\{data}', Result),
+      'Policy rejects {data} when it is a later path component');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionTarget('data{x}', Result),
+      'Policy rejects a manifest token embedded mid-component');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionTarget('{data}\sub', Result),
+      'Policy accepts {data}\sub');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionTarget('sub\dir', Result),
+      'Policy accepts a truly relative junction target');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.ssh', Result),
+      'Policy denies a junction over %USERPROFILE%\.ssh');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.aws\config', Result),
+      'Policy denies a junction over %USERPROFILE%\.aws');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.gnupg', Result),
+      'Policy denies a junction over %USERPROFILE%\.gnupg');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.kube', Result),
+      'Policy denies a junction over %USERPROFILE%\.kube');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(TPortappixPolicy.ValidateJunctionHost('%USERPROFILE%\.config\portappix', Result),
+      'Policy still accepts an innocuous dot-folder host');
+  finally
+    Result.Free;
+  end;
+
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateJunctionHost('%PROGRAMDATA%\Package Cache\x', Result),
+      'Policy denies junctions in the %PROGRAMDATA% system subtrees');
+  finally
+    Result.Free;
+  end;
+
   Env := TDictionary<string, string>.Create;
   Result := TPolicyResult.Create;
   try
@@ -370,8 +516,42 @@ begin
   Env := TDictionary<string, string>.Create;
   Result := TPolicyResult.Create;
   try
+    Env.Add('PATH', '{app}\bin;{data}\tools');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows PATH entries rooted at {app}/{data}');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATH', 'C:\evil;{app}');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a host PATH entry listed next to {app}');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
     Env.Add('PATH', '{app}\bin;%PATH%');
-    Check(TPortappixPolicy.ValidateEnvironment(Env, Result), 'Policy allows {app} PATH overrides');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a %PATH% passthrough entry (host PATH must not be inherited)');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('COMSPEC', 'C:\evil\cmd.exe');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects COMSPEC overrides (removed from the allow-list)');
   finally
     Result.Free;
     Env.Free;
@@ -397,6 +577,141 @@ begin
   finally
     Result.Free;
     Env.Free;
+  end;
+
+  // Registry keys reach reg.exe on a command line: a double quote would split
+  // the argument, so it is refused by policy.
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateRegistryPath(
+      'HKCU\Software\Vendor\App" HKCU\Software\Microsoft "z', Result),
+      'Policy denies a registry key containing a double quote');
+  finally
+    Result.Free;
+  end;
+
+  // Wow6432Node as the "vendor" would sidestep the vendor deny-list.
+  Result := TPolicyResult.Create;
+  try
+    Check(not TPortappixPolicy.ValidateRegistryPath(
+      'HKCU\Software\Wow6432Node\Microsoft\Windows', Result),
+      'Policy denies HKCU\Software\Wow6432Node');
+  finally
+    Result.Free;
+  end;
+
+  // PATHEXT is a list of extensions, not directories.
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '.COM;.EXE;.BAT;.CMD;.PY');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows a PATHEXT list of plain extensions');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '.PY;%PATHEXT%');
+    Check(TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy allows PATHEXT to extend the host list with %PATHEXT%');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', '{app}\evil;.EXE');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects a PATHEXT entry that is not an extension');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+
+  Env := TDictionary<string, string>.Create;
+  Result := TPolicyResult.Create;
+  try
+    Env.Add('PATHEXT', ' ; ');
+    Check(not TPortappixPolicy.ValidateEnvironment(Env, Result),
+      'Policy rejects an empty PATHEXT');
+  finally
+    Result.Free;
+    Env.Free;
+  end;
+end;
+
+procedure TestRegistryQuoting;
+var
+  Ops: IPortappixRegistryOps;
+  Ran: Boolean;
+  Raised: Boolean;
+begin
+  Ran := False;
+  Ops := TPortappixRegistryOps.Create(
+    function(const ACommandLine: string; out AExitCode: Cardinal;
+      const ACurrentDirectory: string; const ATimeoutMs: DWORD): Boolean
+    begin
+      Ran := True;
+      AExitCode := 0;
+      Result := True;
+    end);
+
+  // Defence in depth below the policy layer: even a key that bypassed policy
+  // (e.g. read back from a journal) never reaches reg.exe with a quote.
+  Raised := False;
+  try
+    Ops.DeleteKey('HKCU\Software\Vendor\App" HKCU\Software\Microsoft "z');
+  except
+    on E: EPortappixRegistryError do
+      Raised := True;
+  end;
+  Check(Raised and not Ran,
+    'Registry ops refuse to build a reg.exe command line from a quoted key');
+
+  Raised := False;
+  try
+    Ops.ExportKey('HKCU\Software\Vendor\App', 'C:\out\');
+  except
+    on E: EPortappixRegistryError do
+      Raised := True;
+  end;
+  Check(Raised and not Ran,
+    'Registry ops refuse an argument ending in a backslash (it would escape the quote)');
+
+  Check(Ops.DeleteKey('HKCU\Software\Vendor\App') and Ran,
+    'Registry ops still run reg.exe for an ordinary key');
+end;
+
+procedure TestConsentDescription;
+var
+  Dir, ManifestPath: string;
+  Manifest: TPortappixManifest;
+  Text: string;
+begin
+  Dir := TPath.Combine(TPath.GetTempPath, 'portappix-consent-' +
+    IntToStr(GetTickCount64));
+  ForceDirectories(Dir);
+  try
+    ManifestPath := TPath.Combine(Dir, 'app.json');
+    TFile.WriteAllText(ManifestPath,
+      '{"schema":1,"id":"consentdemo","exe":"App\\tool.exe","args":"--portable --x"}',
+      TEncoding.UTF8);
+    Manifest := TPortappixManifest.LoadFromFile(ManifestPath);
+    try
+      Text := TPortappixPolicy.DescribeManifest(Manifest);
+      Check(ContainsText(Text, 'App\tool.exe') and ContainsText(Text, '--portable --x'),
+        'Consent description shows the program and its arguments');
+    finally
+      Manifest.Free;
+    end;
+  finally
+    TDirectory.Delete(Dir, True);
   end;
 end;
 
@@ -462,6 +777,21 @@ begin
     Check(VApp.License = 'MIT', 'License parsed');
     Check(VApp.Redistribution = 'vendor-link-only', 'Redistribution parsed');
     Check(ContainsStr(VApp.ManifestOverlay, '-p'), 'ManifestOverlay parsed');
+
+    // Unsafe strip prefixes are rejected at parse time (R23). The JSON
+    // needs the backslashes escaped so the parser sees the real value.
+    for var BadPrefix in TArray<string>.Create('C:\Users\x', '\x', 'C:x', '..\..') do
+    begin
+      var EscapedPrefix := StringReplace(BadPrefix, '\', '\\', [rfReplaceAll]);
+      ExpectException(
+        procedure
+        begin
+          Catalog.LoadFromJson('{"apps":[{"id":"p","name":"P","version":"1.0",' +
+            '"url":"https://example.com/p.zip","sha256":"' + Sha +
+            '","size":1,"stripPrefix":"' + EscapedPrefix + '"}]}');
+        end,
+        'Catalog rejects an unsafe stripPrefix "' + BadPrefix + '"');
+    end;
 
     Catalog.LoadFromJson(GoodJson);
     Check((Catalog.FindById('demo').Kind = 'package') and
@@ -543,6 +873,115 @@ begin
       TFile.Delete(SigFile);
     if TFile.Exists(CatalogFile) then
       TFile.Delete(CatalogFile);
+  end;
+end;
+
+procedure TestJunctionAncestorPolicy(const ARoot: string);
+var
+  AppData, TestName, AllowedRoot, JunctionPath, HostPath, TargetPath: string;
+  PlainHostPath: string;
+  AppDir, ManifestPath, EscapedHostPath: string;
+  OriginalAppData: string;
+  HadAppData: Boolean;
+  Guid: TGUID;
+  Policy: TPolicyResult;
+  Runner: TPortableAppRunner;
+  Rejected: Boolean;
+begin
+  if CreateGUID(Guid) <> 0 then
+  begin
+    Check(False, 'Junction ancestor policy: unable to create a unique fixture name');
+    Exit;
+  end;
+  TestName := 'PortappixAncestorTest-' +
+    GUIDToString(Guid).Replace('{', '').Replace('}', '');
+
+  // Run against a private APPDATA under the test root rather than the real
+  // profile: the test then never writes into the user's %APPDATA%, and it
+  // behaves the same on hosts where %APPDATA% is virtualized (MSIX-packaged
+  // parents redirect it to a per-package LocalCache, so a junction created
+  // there does not resolve the way the test expects). The policy reads
+  // APPDATA at call time, so the override covers every check below.
+  AppData := TPath.Combine(ARoot, 'ancestor-appdata');
+  ForceDirectories(AppData);
+  OriginalAppData := GetEnvironmentVariable('APPDATA');
+  HadAppData := OriginalAppData <> '';
+  SetEnvironmentVariable('APPDATA', PChar(AppData));
+  try
+    AllowedRoot := TPath.Combine(AppData, TestName);
+    JunctionPath := TPath.Combine(AllowedRoot, 'redirect');
+    HostPath := TPath.Combine(JunctionPath, 'host');
+    PlainHostPath := TPath.Combine(TPath.Combine(AllowedRoot, 'plain'), 'host');
+    TargetPath := TPath.Combine(TPath.Combine(AppData, 'Microsoft'), TestName);
+    AppDir := TPath.Combine(TPath.Combine(ARoot, 'Apps'), 'ancestorcheck');
+    ManifestPath := TPath.Combine(AppDir, 'app.json');
+    ForceDirectories(AllowedRoot);
+    ForceDirectories(TPath.GetDirectoryName(PlainHostPath));
+    ForceDirectories(TargetPath);
+    ForceDirectories(AppDir);
+
+    if not CreateJunction(JunctionPath, TargetPath) then
+    begin
+      Check(False, 'Junction ancestor policy: fixture junction could not be created');
+      SafeDeleteTree(AllowedRoot);
+      SafeDeleteTree(TargetPath);
+      Exit;
+    end;
+
+    try
+      // Positive control: the same layout without the redirect is allowed, so
+      // the denial below is caused by the redirect and not by an unrelated
+      // resolution failure.
+      Policy := TPolicyResult.Create;
+      try
+        Check(TPortappixPolicy.ValidateJunctionHost(PlainHostPath, Policy),
+          'Junction ancestor policy: an unredirected host under APPDATA is allowed');
+      finally
+        Policy.Free;
+      end;
+
+      Policy := TPolicyResult.Create;
+      try
+        Check(not TPortappixPolicy.ValidateJunctionHost(HostPath, Policy),
+          'Junction ancestor policy: a redirect into APPDATA\\Microsoft is denied');
+      finally
+        Policy.Free;
+      end;
+
+      EscapedHostPath := HostPath.Replace('\', '\\');
+      TFile.WriteAllText(ManifestPath,
+        '{"schema":1,"id":"ancestorcheck","name":"ancestorcheck",' +
+        '"exe":"missing.exe","junctions":{"' + EscapedHostPath +
+        '":"{data}\\target"}}', TEncoding.UTF8);
+      Runner := TPortableAppRunner.Create(ManifestPath, ARoot);
+      try
+        Rejected := False;
+        try
+          Runner.Run;
+        except
+          on E: EPortappixPolicyError do
+            Rejected := True;
+        end;
+        Check(Rejected,
+          'Junction ancestor policy: Runner rejects a redirected host before mutation');
+        Check(not TDirectory.Exists(HostPath),
+          'Junction ancestor policy: redirected host leaf was not created');
+      finally
+        Runner.Free;
+      end;
+    finally
+      if IsReparsePoint(JunctionPath) then
+        DeleteJunction(JunctionPath);
+      SafeDeleteTree(AllowedRoot);
+      SafeDeleteTree(TargetPath);
+    end;
+  finally
+    // Restore the caller's APPDATA exactly (including "unset").
+    if HadAppData then
+      SetEnvironmentVariable('APPDATA', PChar(OriginalAppData))
+    else
+      SetEnvironmentVariable('APPDATA', nil);
+    SafeDeleteTree(AppData);
   end;
 end;
 
@@ -976,6 +1415,22 @@ const
   OldTrustedKeyHex =
     '4543533120000000A9ED638DB255D1CEC43A7BCA227247BD2A6A2667C8488C985732CD8A9828E522' +
     'AAF3945B6E71F5CB811E1EF272A4A3775E127A60C87F59916F6E6A10A0609E0F';
+  // A third synthetic P-256 key (test-only, generated in a temp directory and
+  // discarded) with signatures over the DOMAIN-TAGGED digests introduced by
+  // R32 domain separation. The private key never existed in the repository
+  // and only these public vectors are retained.
+  DomainPubBlobHex =
+    '454353312000000022A2E3BD574D048D00DBFBEB4502C5FCB90254858D10666F436F2F1F' +
+    '7E7C05313A0070654BD7858BAE97C0317032221993B5B7E9E3273E7122FF851D499574DE';
+  DomainCatalogSigHex =
+    'FC8151414B6CB161744D1B6BBBF76959343C21611D63EE71C7DFFCFF38966BFF669B3E39' +
+    '95886A6D3547684410244EE4D6406824B1C3224FF5A8494AEA6EC778';
+  DomainReleasesSigHex =
+    '52914F07FF4B5DED7C3562CF486232FD27C1F692701A10652790AA0EF9B96B120E8895' +
+    '279C1C95F4E18A3744F3A36BF6C7BF0B920BD5DC178A7634E2F7E72D0D';
+  DomainRawSigHex =
+    '904DC48107FFEF7DB4236D9DCC89249ABDC74DEC222228782949F1E6E8F054619C0E5BEF' +
+    '9FC2411A5526DDB8F9A479C90698BB8F8332E2F31652BD876AF69F8D';
 var
   Content: TBytes;
   NewSig: TBytes;
@@ -997,9 +1452,13 @@ begin
   Check(not SameText(CatalogPublicKeyHex, OldTrustedKeyHex),
     'Signature: the embedded trusted public key changed during rotation');
 
-  // New key acceptance.
-  Check(VerifySignatureForCatalog(Content, NewSig),
-    'Signature: trusted public key accepts a valid new-key signature');
+  // New key acceptance. The trusted pin still verifies raw-content signatures
+  // through the low-level primitive; artifact verification is domain-bound
+  // from R32 on, so the legacy raw signature is NOT a catalog signature.
+  Check(not SameText(CatalogPublicKeyHex, OldTrustedKeyHex),
+    'Signature: the embedded trusted public key changed during rotation');
+  Check(not VerifySignatureForCatalog(Content, NewSig),
+    'Signature: a legacy raw-content signature is not accepted as a catalog signature');
   Check(VerifySignatureWithKey(Content, NewSig, CatalogPublicKeyBlob),
     'Signature: VerifySignatureWithKey accepts the new key via the embedded blob');
 
@@ -1044,6 +1503,36 @@ begin
   // Empty content is refused, consistent with the pre-rotation policy.
   Check(not VerifySignatureForCatalog(nil, NewSig),
     'Signature: empty catalog content is rejected');
+
+  // Domain separation (R32): signatures are bound to the artifact type by
+  // hashing "<domain>\n" before the content.
+  var DomainPub := HexToBytes(DomainPubBlobHex);
+  var DomainCatalogSig := HexToBytes(DomainCatalogSigHex);
+  var DomainReleasesSig := HexToBytes(DomainReleasesSigHex);
+  var DomainRawSig := HexToBytes(DomainRawSigHex);
+  Check(VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainCatalogSig, DomainPub),
+    'Signature: a catalog-domain signature verifies for the catalog domain');
+  Check(VerifySignatureForDomain(ReleasesSignatureDomain, Content,
+    DomainReleasesSig, DomainPub),
+    'Signature: a releases-domain signature verifies for the releases domain');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainReleasesSig, DomainPub),
+    'Signature: a releases-domain signature is rejected as a catalog signature');
+  Check(not VerifySignatureForDomain(ReleasesSignatureDomain, Content,
+    DomainCatalogSig, DomainPub),
+    'Signature: a catalog-domain signature is rejected as a releases signature');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainRawSig, DomainPub),
+    'Signature: an untagged (raw) signature is rejected for a domain');
+  Check(VerifySignatureWithKey(Content, DomainRawSig, DomainPub),
+    'Signature: the low-level raw primitive still verifies untagged content');
+  Check(not VerifySignatureForDomain(CatalogSignatureDomain, Content,
+    DomainCatalogSig, OtherPub),
+    'Signature: a domain signature does not verify under another key');
+  Check(not VerifySignatureDigest(Copy(SignatureDigest(CatalogSignatureDomain,
+    Content), 0, 31), DomainCatalogSig, DomainPub),
+    'Signature: a truncated digest is rejected');
 end;
 
 procedure TestJournal(const ARoot: string);
@@ -2053,6 +2542,65 @@ begin
     Check((not ParseReparseBuffer(Data, 'synthetic', Inspection)) and
       (Inspection.ErrorMessage <> '') and (not Inspection.TargetParsed),
       'Inspection: an empty substitute name is ambiguous and not parsed');
+
+    // Mount point whose names run to the very end of the buffer with no
+    // terminator and no padding: the parser must copy exactly the declared
+    // bytes instead of scanning past the buffer for a null.
+    begin
+      var SubName := '\??\C:\exact';
+      var SubBytes := Length(SubName) * SizeOf(WideChar);
+      SetLength(Data, MountPointPathBufferOffset + SubBytes);
+      FillChar(Data[0], Length(Data), 0);
+      Data2 := PReparseDataBuffer(@Data[0]);
+      Data2.ReparseTag := IO_REPARSE_TAG_MOUNT_POINT;
+      Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+      Data2.SubstituteNameOffset := 0;
+      Data2.SubstituteNameLength := USHORT(SubBytes);
+      Move(SubName[1], Data[MountPointPathBufferOffset], SubBytes);
+      Check(ParseReparseBuffer(Data, 'synthetic', Inspection) and
+        Inspection.TargetParsed and (Inspection.Target = 'C:\exact'),
+        'Inspection: an unterminated mount-point name is read exactly, not past the buffer');
+    end;
+
+    // Odd byte length cannot be a UTF-16 name.
+    SetLength(Data, MountPointPathBufferOffset + 8);
+    FillChar(Data[0], Length(Data), 0);
+    Data2 := PReparseDataBuffer(@Data[0]);
+    Data2.ReparseTag := IO_REPARSE_TAG_MOUNT_POINT;
+    Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+    Data2.SubstituteNameLength := 3;
+    Check(not ParseReparseBuffer(Data, 'synthetic', Inspection) and
+      (Inspection.ErrorMessage <> ''),
+      'Inspection: an odd reparse name length is rejected');
+
+    // Symbolic links carry a ULONG Flags field before their PathBuffer; the
+    // names must be read from after it, not with the mount-point layout.
+    begin
+      var SymName := '\??\C:\symtarget';
+      var SymBytes := Length(SymName) * SizeOf(WideChar);
+      SetLength(Data, SymlinkPathBufferOffset + SymBytes);
+      FillChar(Data[0], Length(Data), 0);
+      Data2 := PReparseDataBuffer(@Data[0]);
+      Data2.ReparseTag := IO_REPARSE_TAG_SYMLINK;
+      Data2.ReparseDataLength := USHORT(Length(Data) - ReparseHeaderSize);
+      Data2.SubstituteNameOffset := 0;
+      Data2.SubstituteNameLength := USHORT(SymBytes);
+      PCardinal(@Data[MountPointPathBufferOffset])^ := 0; // Flags: absolute
+      Move(SymName[1], Data[SymlinkPathBufferOffset], SymBytes);
+      Check(ParseReparseBuffer(Data, 'synthetic', Inspection) and
+        (Inspection.Kind = rkSymlink) and (Inspection.Target = 'C:\symtarget'),
+        'Inspection: a symbolic-link target is parsed after its Flags field');
+    end;
+
+    // A real symbolic link (when the host allows creating one) reports its
+    // actual target.
+    if SymlinkCreated then
+    begin
+      Inspection := InspectPath(TPath.Combine(Root, 'sym'));
+      Check(Inspection.TargetParsed and
+        TPortappixTransaction.SameCanonicalPath(Inspection.Target, TargetDir),
+        'Inspection: a real symbolic link reports its exact target');
+    end;
   finally
     // Remove only the objects this test created. Junction deletion is
     // non-recursive, so the target tree survives until the final delete.
@@ -3416,6 +3964,9 @@ function TFakeTxRegistryOps.ExportKey(const AKey, AFileName: string): Boolean;
 begin
   if not FExportSucceeds then
     Exit(False);
+  if FFailDataExport and
+     TPath.GetFileName(AFileName).StartsWith('registry.export.') then
+    Exit(False);
   FCallLog.Add('export:' + AKey);
   ForceDirectories(TPath.GetDirectoryName(AFileName));
   TFile.WriteAllText(AFileName,
@@ -3431,6 +3982,9 @@ var
   Line, TrimmedLine, RegKey: string;
 begin
   if not FImportSucceeds then
+    Exit(False);
+  if (FFailImportName <> '') and
+     SameText(TPath.GetFileName(AFileName), FFailImportName) then
     Exit(False);
   FCallLog.Add('import:' + TPath.GetFileName(AFileName));
   if TFile.Exists(AFileName) then
@@ -3872,6 +4426,210 @@ begin
   finally
     Journal.Free;
   end;
+end;
+
+// The cleanup and recovery paths must neither lose the app's registry data nor
+// replace it with the host's, and every failed run must restore the host.
+procedure TestCleanupDataSafety(const ARoot: string);
+const
+  Key = 'HKCU\Software\Vendor\Safety';
+  Portable = '"Value"="portable"';
+var
+  Root: string;
+  RegOps: TFakeTxRegistryOps;
+  HostOps: TFakeHostPathOps;
+  RegOpsRef: IPortappixRegistryOps;
+  HostOpsRef: IPortappixHostPathOps;
+  Journal: TPortappixJournal;
+  JournalRef: IPortappixJournal;
+
+  procedure NewFakes;
+  begin
+    RegOps := TFakeTxRegistryOps.Create;
+    HostOps := TFakeHostPathOps.Create;
+    RegOpsRef := RegOps;
+    HostOpsRef := HostOps;
+    Journal := TPortappixJournal.Create(Root, RegOps, HostOps);
+    JournalRef := Journal;
+  end;
+
+  function RegistryFile(const AAppId: string): string;
+  begin
+    Result := TPath.Combine(Root, 'Data\' + AAppId + '\registry.reg');
+  end;
+
+  function HostPath(const AAppId: string): string;
+  begin
+    Result := ExpandPercentVariables('%APPDATA%') + '\Portappix-' + AAppId;
+  end;
+
+  // Runs a real, instantly exiting process and returns the error Run raised.
+  function RunApp(const AAppId: string): string;
+  var
+    AppDir, ManifestFile: string;
+    Runner: TPortableAppRunner;
+  begin
+    Result := '';
+    AppDir := TPath.Combine(Root, 'Apps\' + AAppId);
+    ForceDirectories(AppDir);
+    ManifestFile := TPath.Combine(AppDir, 'app.json');
+    TFile.WriteAllText(ManifestFile, Format(
+      '{"id":"%s","exe":"%s","args":"/c exit 0",' +
+      '"registry":["HKCU\\Software\\Vendor\\Safety"],' +
+      '"junctions":{"%%APPDATA%%\\Portappix-%0:s":"{data}\\JTarget"}}',
+      [AAppId, StringReplace(GetEnvironmentVariable('ComSpec'), '\', '\\',
+        [rfReplaceAll])]), TEncoding.UTF8);
+    ForceDirectories(TPath.GetDirectoryName(RegistryFile(AAppId)));
+    TFile.WriteAllText(RegistryFile(AAppId), RegistryFileHeader + sLineBreak +
+      sLineBreak + '[' + Key + ']' + sLineBreak + Portable + sLineBreak,
+      TEncoding.Unicode);
+
+    Runner := TPortableAppRunner.Create(ManifestFile, JournalRef, Root, RegOpsRef);
+    try
+      Runner.HostPathOps := HostOpsRef;
+      try
+        Runner.Run;
+      except
+        on E: Exception do
+          Result := E.Message;
+      end;
+    finally
+      Runner.Free;
+    end;
+  end;
+
+  function TransactionDir(const AAppId: string): string;
+  begin
+    Result := '';
+    if TDirectory.Exists(Journal.TransactionsDirectory) then
+      for var Dir in TDirectory.GetDirectories(Journal.TransactionsDirectory) do
+        if TPath.GetFileName(Dir).StartsWith(AAppId + '-') then
+          Result := Dir;
+  end;
+
+  function JournalText(const AAppId: string): string;
+  begin
+    Result := TFile.ReadAllText(
+      TPath.Combine(TransactionDir(AAppId), 'transaction.json'), TEncoding.UTF8);
+  end;
+
+  function Calls(const AEntry: string): Integer;
+  begin
+    Result := 0;
+    for var Line in RegOps.CallLog do
+      if SameText(Line, AEntry) then
+        Inc(Result);
+  end;
+
+  function RestoreImports: Integer;
+  begin
+    Result := 0;
+    for var Line in RegOps.CallLog do
+      if Line.StartsWith('import:registry_backup_') then
+        Inc(Result);
+  end;
+
+begin
+  Writeln('Testing cleanup data safety...');
+  Root := TPath.Combine(ARoot, 'cleanup-safety');
+  ForceDirectories(Root);
+
+  // 1. A failure before the launch restores the host straight away.
+  NewFakes;
+  RegOps.AddKey(Key);
+  RegOps.FailImportName := 'registry.reg';
+  Check(RunApp('prelaunch') <> '', 'Cleanup safety: the pre-launch failure is raised');
+  Check(RegOps.KeyExists(Key) and (RestoreImports = 1),
+    'Cleanup safety: a pre-launch failure restores the host registry key');
+  Check(not HostOps.PathExists(HostPath('prelaunch')),
+    'Cleanup safety: a pre-launch failure removes the junction');
+  Check(TransactionDir('prelaunch') = '',
+    'Cleanup safety: a pre-launch failure leaves no transaction behind');
+  Check(Calls('export:' + Key) = 1,
+    'Cleanup safety: host keys are not exported when the app never ran');
+  Check(ContainsStr(TFile.ReadAllText(RegistryFile('prelaunch'), TEncoding.Unicode),
+    Portable), 'Cleanup safety: a pre-launch failure keeps the portable registry');
+
+  // 2. A failed export keeps the app's values on the host until a retry.
+  NewFakes;
+  RegOps.AddKey(Key);
+  RegOps.FailDataExport := True;
+  Check(RunApp('noexport') = '', 'Cleanup safety: the run survives a failed export');
+  Check((Calls('delete:' + Key) = 1) and (RestoreImports = 0),
+    'Cleanup safety: a failed export neither clears nor restores the key');
+  Check(not HostOps.PathExists(HostPath('noexport')),
+    'Cleanup safety: a failed export still removes the junction');
+  Check(TransactionDir('noexport') <> '',
+    'Cleanup safety: a failed export keeps the transaction');
+  Journal.RecoverPendingCleanups;
+  Check((RestoreImports = 0) and (TransactionDir('noexport') <> ''),
+    'Cleanup safety: recovery keeps the key while the export still fails');
+  RegOps.FailDataExport := False;
+  Journal.RecoverPendingCleanups;
+  Check((Calls('export:' + Key) = 2) and (RestoreImports = 1) and
+    (TransactionDir('noexport') = ''),
+    'Cleanup safety: a later recovery exports, restores and completes');
+
+  // 3. Same, for a key the host did not have: nothing to restore must not be
+  // mistaken for nothing left to do.
+  NewFakes;
+  RegOps.FailDataExport := True;
+  RunApp('noexportnew');
+  Check(RegOps.KeyExists(Key) and (TransactionDir('noexportnew') <> ''),
+    'Cleanup safety: a failed export keeps a key the host did not have');
+  RegOps.FailDataExport := False;
+  Journal.RecoverPendingCleanups;
+  Check((not RegOps.KeyExists(Key)) and (TransactionDir('noexportnew') = ''),
+    'Cleanup safety: recovery then removes it and completes');
+
+  // 4. Recovery after a partial cleanup must not export the restored host key.
+  NewFakes;
+  RegOps.AddKey(Key);
+  HostOps.FailDelete := True;
+  RunApp('partial');
+  Check((RestoreImports = 1) and (TransactionDir('partial') <> ''),
+    'Cleanup safety: a stuck junction leaves the restored transaction open');
+  Check(ContainsStr(JournalText('partial'), PortappixExportDone),
+    'Cleanup safety: the journal records that the export is saved');
+  var Saved := TFile.ReadAllText(RegistryFile('partial'), TEncoding.Unicode);
+  Journal.RecoverPendingCleanups;
+  HostOps.FailDelete := False;
+  Journal.RecoverPendingCleanups;
+  Check(Calls('export:' + Key) = 2, // host backup + the one data export
+    'Cleanup safety: recovery never exports the restored host key');
+  Check(TFile.ReadAllText(RegistryFile('partial'), TEncoding.Unicode) = Saved,
+    'Cleanup safety: recovery leaves the portable registry as saved');
+  Check(TransactionDir('partial') = '',
+    'Cleanup safety: the partial cleanup completes once the junction goes');
+
+  // 5. The same guard for a journal written before the marker existed.
+  NewFakes;
+  RegOps.AddKey(Key);
+  var TxId := TPortappixTransaction.NewTxId('oldjournal');
+  var TxDir := TPath.Combine(Journal.TransactionsDirectory, TxId);
+  var DataDir := TPath.Combine(Root, 'Data\oldjournal');
+  ForceDirectories(TxDir);
+  ForceDirectories(DataDir);
+  var BackupFile := TPath.Combine(TxDir, 'registry_backup_0.reg');
+  TFile.WriteAllText(BackupFile, RegistryFileHeader + sLineBreak, TEncoding.Unicode);
+  var Store := TPortappixJournalStore.Create;
+  try
+    var Old: IPortappixTransaction := TPortappixTransaction.Create(Store, TxDir,
+      TxId, 'oldjournal', Now, txCleaning, DataDir, False);
+    Old.RecordOperation(TPortappixTransaction.MakeOperation(
+      okRegistryBackup, '', '', BackupFile, Key));
+    Old.MarkOperation(0, opDone);
+    Old.RecordOperation(TPortappixTransaction.MakeOperation(
+      okRegistryDelete, '', '', BackupFile, Key));
+    Old.MarkOperation(1, opRestored);
+    Old := nil;
+    Journal.RecoverPendingCleanups;
+  finally
+    Store.Free;
+  end;
+  Check((Calls('export:' + Key) = 0) and not TDirectory.Exists(TxDir),
+    'Cleanup safety: an older journal with a restored key is not re-exported');
+  JournalRef := nil;
 end;
 
 procedure TestUnownedJunctionReviewExperience(const ARoot: string);
@@ -4628,6 +5386,7 @@ var
   RepoCatalog: string;
   RepoSig: string;
   LogOutput: TStringList;
+  FixtureCatalog: TPortappixCatalog;
 begin
   RepoCatalog := 'catalog.json';
   if not TFile.Exists(RepoCatalog) then
@@ -4687,8 +5446,16 @@ begin
       'Unverifiable catalog keeps the pending updates queue intact');
     Manager.RemovePendingUpdate('fastfetch');
 
+    // Steps 5-7 exercise the apply logic itself. The signature gate is
+    // covered by step 4 above and by TestCatalogSignatureEnforcement; the
+    // checked-in production catalog is signed with the operator key, which a
+    // test build does not hold, so the parsed catalog is injected here. The
+    // seam exists only in PORTAPPIX_TESTUPDATE builds.
+{$IFDEF PORTAPPIX_TESTUPDATE}
+    FixtureCatalog := TPortappixCatalog.Create;
+    FixtureCatalog.LoadFromJson(TFile.ReadAllText(RepoCatalog, TEncoding.UTF8));
+
     // 5. Unknown ids are dropped
-    TFile.Copy(RepoSig, SigPath, True); // restore valid signature
     var UnknownApp := TCatalogApp.Create;
     try
       UnknownApp.Id := 'nonexistent-app-xyz';
@@ -4698,7 +5465,7 @@ begin
       UnknownApp.Free;
     end;
     Check(Manager.HasPendingUpdate('nonexistent-app-xyz'), 'Unknown app is queued');
-    Manager.ApplyPendingUpdates;
+    Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog);
     Check(not Manager.HasPendingUpdate('nonexistent-app-xyz'),
       'Unknown app ID is dropped during apply');
 
@@ -4715,7 +5482,7 @@ begin
       NoNewerApp.Free;
     end;
     Check(Manager.HasPendingUpdate('everything'), 'everything queued');
-    Manager.ApplyPendingUpdates;
+    Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog);
     Check(not Manager.HasPendingUpdate('everything'),
       'Queued update with catalog version no newer than installed is dropped');
 
@@ -4739,7 +5506,7 @@ begin
       TFile.WriteAllText(TPath.Combine(ARoot, 'Apps\fastfetch\app.json'),
         '{"id":"fastfetch","exe":"fastfetch.exe","version":"1.0.0"}', TEncoding.UTF8);
 
-      Manager.ApplyPendingUpdates(
+      Manager.ApplyPendingUpdatesAgainstCatalog(FixtureCatalog,
         procedure(const AId: string; ARead, ATotal: Int64; var AAbort: Boolean)
         begin
           AAbort := True;
@@ -4759,7 +5526,9 @@ begin
       LogOutput.Free;
       Manager.OnLog := nil;
     end;
+{$ENDIF}
   finally
+    FixtureCatalog.Free;
     Manager.Free;
   end;
 end;
@@ -4954,6 +5723,378 @@ begin
   end;
 end;
 
+procedure TestQuoteArgumentAndHex;
+begin
+  Check(QuoteArgument('') = '""',
+    'QuoteArgument: an empty value becomes an empty quoted argument');
+  Check(QuoteArgument('plain') = '"plain"', 'QuoteArgument: a plain value is quoted');
+  Check(QuoteArgument('C:\Program Files\App') = '"C:\Program Files\App"',
+    'QuoteArgument: embedded spaces stay inside the quotes');
+  Check(QuoteArgument('a\') = '"a\\"',
+    'QuoteArgument: a trailing backslash is doubled before the closing quote');
+  Check(QuoteArgument('a"b') = '"a\"b"',
+    'QuoteArgument: an embedded quote is escaped');
+  Check(QuoteArgument('a\"b') = '"a\\\"b"',
+    'QuoteArgument: a backslash before an embedded quote is doubled');
+  Check(QuoteArgument('C:\dir\') = '"C:\dir\\"',
+    'QuoteArgument: a path ending in a separator keeps the separator');
+
+  ExpectException(
+    procedure
+    begin
+      HexToBytes('ABC');
+    end,
+    'HexToBytes rejects odd-length input');
+  ExpectException(
+    procedure
+    begin
+      HexToBytes('ZZ');
+    end,
+    'HexToBytes rejects non-hexadecimal input');
+  Check(Length(HexToBytes('00FF')) = 2, 'HexToBytes still decodes even-length input');
+end;
+
+procedure TestCatalogFreshnessAndCaps;
+begin
+  ValidateCatalogFreshness(DateToISO8601(Now));
+  Check(True, 'Catalog freshness: a fresh timestamp is accepted');
+
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('');
+    end,
+    'Catalog freshness: a missing generatedAt is rejected');
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('2020-01-01T00:00:00Z');
+    end,
+    'Catalog freshness: a stale generatedAt is rejected');
+  ExpectException(
+    procedure
+    begin
+      ValidateCatalogFreshness('not-a-date');
+    end,
+    'Catalog freshness: a malformed generatedAt is rejected');
+
+  Check(not CatalogDownloadCapExceeded(0, 1024),
+    'Download cap: a small body is allowed');
+  Check(CatalogDownloadCapExceeded(11 * 1024 * 1024, 0),
+    'Download cap: an oversized declared Content-Length is rejected up front');
+  Check(CatalogDownloadCapExceeded(0, 11 * 1024 * 1024),
+    'Download cap: an oversized stream is cancelled mid-transfer');
+  Check(CatalogDownloadCapExceeded(11 * 1024 * 1024, 16),
+    'Download cap: a lying declared length does not bypass the cap');
+end;
+
+procedure TestFileAndRegistryComponents;
+begin
+  Check(not IsSafeFileComponent('name.'),
+    'IsSafeFileComponent rejects a trailing dot');
+  Check(not IsSafeFileComponent('name '),
+    'IsSafeFileComponent rejects a trailing space');
+  Check(IsSafeFileComponent('name.txt'),
+    'IsSafeFileComponent still accepts an ordinary file name');
+  Check(not IsSafeFileComponent('..'), 'IsSafeFileComponent rejects ..');
+
+  Check(IsSafeRegistryKeyComponent('My*Key'),
+    'Registry components allow * (legal in key names)');
+  Check(IsSafeRegistryKeyComponent('Name:WithColon'),
+    'Registry components allow : (legal in key names)');
+  Check(IsSafeRegistryKeyComponent('Name.'),
+    'Registry components allow a trailing dot');
+  Check(not IsSafeRegistryKeyComponent(''),
+    'Registry components reject an empty name');
+  Check(not IsSafeRegistryKeyComponent('a\b'),
+    'Registry components reject a backslash');
+  Check(not IsSafeRegistryKeyComponent('a'#1'b'),
+    'Registry components reject control characters');
+end;
+
+procedure TestSafeDeleteTree(const ARoot: string);
+var
+  Tree, Canary, Nested, LinkPath: string;
+  MissingPath, InvalidPath, AccessDeniedPath: string;
+  FailedLoudly: Boolean;
+  WinError, AclResult, RestoreResult: DWORD;
+  AccessHandle: THandle;
+
+  function ExecuteIcacls(const AArguments: string): DWORD;
+  var
+    StartupInfo: TStartupInfo;
+    ProcessInfo: TProcessInformation;
+    CommandLine: string;
+    IcaPath: string;
+  begin
+    IcaPath := TPath.Combine(GetEnvironmentVariable('WINDIR'),
+      'System32\icacls.exe');
+    CommandLine := Format('"%s" %s', [IcaPath, AArguments]);
+    FillChar(StartupInfo, SizeOf(StartupInfo), 0);
+    StartupInfo.cb := SizeOf(StartupInfo);
+    FillChar(ProcessInfo, SizeOf(ProcessInfo), 0);
+    if not CreateProcess(nil, PChar(CommandLine), nil, nil, False,
+      CREATE_NO_WINDOW, nil, nil, StartupInfo, ProcessInfo) then
+      Exit(DWORD(-1));
+    try
+      if WaitForSingleObject(ProcessInfo.hProcess, INFINITE) <> WAIT_OBJECT_0 then
+        Exit(DWORD(-1));
+      if not GetExitCodeProcess(ProcessInfo.hProcess, Result) then
+        Exit(DWORD(-1));
+    finally
+      CloseHandle(ProcessInfo.hThread);
+      CloseHandle(ProcessInfo.hProcess);
+    end;
+  end;
+begin
+  MissingPath := TPath.Combine(ARoot, 'safedelete-missing');
+  SafeDeleteTree(MissingPath);
+  Check(True, 'SafeDeleteTree treats a missing path as an idempotent success');
+
+  Tree := TPath.Combine(ARoot, 'safedelete-tree');
+  Canary := TPath.Combine(ARoot, 'safedelete-canary');
+  Nested := TPath.Combine(Tree, 'nested');
+  LinkPath := TPath.Combine(Tree, 'link');
+  ForceDirectories(Nested);
+  ForceDirectories(Canary);
+  WriteTextFile(TPath.Combine(Tree, 'file.txt'), 'tree file');
+  WriteTextFile(TPath.Combine(Nested, 'deep.txt'), 'nested file');
+  WriteTextFile(TPath.Combine(Canary, 'keep.txt'), 'canary content');
+
+  if not CreateJunction(LinkPath, Canary) then
+  begin
+    Check(False, 'SafeDeleteTree: fixture junction could not be created');
+    Exit;
+  end;
+  Check(IsReparsePoint(LinkPath), 'SafeDeleteTree: fixture junction exists');
+
+  SafeDeleteTree(Tree);
+
+  Check(not TDirectory.Exists(Tree), 'SafeDeleteTree removes the tree');
+  Check(not IsReparsePoint(LinkPath), 'SafeDeleteTree removes the junction link');
+  Check(TDirectory.Exists(Canary),
+    'SafeDeleteTree leaves the junction target directory in place');
+  Check(TFile.Exists(TPath.Combine(Canary, 'keep.txt')) and
+    (TFile.ReadAllText(TPath.Combine(Canary, 'keep.txt')) = 'canary content'),
+    'SafeDeleteTree never follows a junction: the canary survives');
+
+  SafeDeleteTree(Tree);
+  Check(not TDirectory.Exists(Tree), 'SafeDeleteTree is idempotent for a missing path');
+
+  AccessDeniedPath := TPath.Combine(ARoot, 'safedelete-access-denied');
+  ForceDirectories(AccessDeniedPath);
+  AclResult := ExecuteIcacls(Format('"%s" /deny "*S-1-1-0:(F)"',
+    [AccessDeniedPath]));
+  if AclResult = 0 then
+  begin
+    AccessHandle := CreateFile(PChar(AccessDeniedPath), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if AccessHandle = INVALID_HANDLE_VALUE then
+      WinError := GetLastError
+    else
+    begin
+      CloseHandle(AccessHandle);
+      WinError := ERROR_SUCCESS;
+    end;
+    if WinError = ERROR_ACCESS_DENIED then
+    begin
+      FailedLoudly := False;
+      try
+        SafeDeleteTree(AccessDeniedPath);
+      except
+        on E: EPortappixJunctionError do
+          FailedLoudly := True;
+      end;
+      Check(FailedLoudly,
+        'SafeDeleteTree raises on an ACL-restricted ERROR_ACCESS_DENIED path');
+    end
+    else
+      Check(False, 'SafeDeleteTree: ACL fixture did not produce ERROR_ACCESS_DENIED');
+
+    RestoreResult := ExecuteIcacls(Format('"%s" /remove:d "*S-1-1-0"',
+      [AccessDeniedPath]));
+    if RestoreResult <> 0 then
+      RestoreResult := ExecuteIcacls(Format('"%s" /reset',
+        [AccessDeniedPath]));
+    Check(RestoreResult = 0,
+      'SafeDeleteTree: ACL fixture permissions were restored');
+  end
+  else
+    Check(False, 'SafeDeleteTree: unable to apply the ACL access-denied fixture');
+
+  InvalidPath := TPath.Combine(ARoot, 'invalid*path');
+  if GetFileAttributes(PChar(InvalidPath)) = INVALID_FILE_ATTRIBUTES then
+  begin
+    WinError := GetLastError;
+    if (WinError <> ERROR_FILE_NOT_FOUND) and
+       (WinError <> ERROR_PATH_NOT_FOUND) then
+    begin
+      FailedLoudly := False;
+      try
+        SafeDeleteTree(InvalidPath);
+      except
+        on E: EPortappixJunctionError do
+          FailedLoudly := ContainsText(E.Message, 'Unable to inspect path');
+      end;
+      Check(FailedLoudly,
+        'SafeDeleteTree raises on a non-missing Win32 path error');
+    end
+    else
+      Check(True, 'SafeDeleteTree: invalid-path error fixture unavailable');
+  end
+  else
+    Check(True, 'SafeDeleteTree: invalid-path error fixture unexpectedly resolved');
+end;
+
+procedure TestStripArchivePrefixContainment(const ARoot: string);
+var
+  Dest, Canary: string;
+begin
+  Dest := TPath.Combine(ARoot, 'strip-dest');
+  Canary := TPath.Combine(ARoot, 'strip-canary');
+  ForceDirectories(TPath.Combine(Dest, 'prefix'));
+  ForceDirectories(Canary);
+  WriteTextFile(TPath.Combine(Dest, 'prefix\app.txt'), 'payload');
+  WriteTextFile(TPath.Combine(Canary, 'keep.txt'), 'keep');
+
+  for var BadPrefix in TArray<string>.Create('C:\Users\x', '\x', 'C:x', '..\..') do
+    ExpectException(
+      procedure
+      begin
+        StripArchivePrefix(Dest, BadPrefix);
+      end,
+      'StripArchivePrefix rejects "' + BadPrefix + '"');
+
+  Check(TFile.Exists(TPath.Combine(Canary, 'keep.txt')),
+    'StripArchivePrefix never touches anything outside the destination');
+  Check(TFile.Exists(TPath.Combine(Dest, 'prefix\app.txt')),
+    'StripArchivePrefix leaves the destination intact after a rejection');
+
+  StripArchivePrefix(Dest, 'prefix');
+  Check(TFile.Exists(TPath.Combine(Dest, 'app.txt')),
+    'StripArchivePrefix flattens the prefix contents');
+  Check(not TDirectory.Exists(TPath.Combine(Dest, 'prefix')),
+    'StripArchivePrefix removes the emptied prefix chain');
+end;
+
+procedure TestZipExtractionHardening(const ARoot: string);
+var
+  Payload: string;
+  ZipPath, Dest: string;
+  Zip: TZipFile;
+  Manager: TPortappixPackageManager;
+begin
+  Payload := WriteTextFile(TPath.Combine(ARoot, 'zip-hardening-payload.txt'), 'x');
+  Manager := TPortappixPackageManager.Create(ARoot);
+  try
+    // 1. A directory entry carrying an Alternate Data Stream separator is
+    //    rejected exactly like a file entry is.
+    ZipPath := TPath.Combine(ARoot, 'zip-dir-ads.zip');
+    Zip := TZipFile.Create;
+    try
+      Zip.Open(ZipPath, TZipMode.zmWrite);
+      Zip.Add(Payload, 'dir:stream\');
+      Zip.Close;
+    finally
+      Zip.Free;
+    end;
+    Dest := TPath.Combine(ARoot, 'zip-dir-ads-out');
+    ExpectException(
+      procedure
+      begin
+        Manager.ExtractArchive(ZipPath, Dest);
+      end,
+      'ExtractArchive rejects a directory entry with an ADS separator');
+    Check(not TDirectory.Exists(Dest),
+      'ExtractArchive cleans up after a rejected directory entry');
+
+    // 2. "." components are collapsed before the duplicate check, so "a\b"
+    //    and "a\.\b" collide.
+    ZipPath := TPath.Combine(ARoot, 'zip-dot-dup.zip');
+    Zip := TZipFile.Create;
+    try
+      Zip.Open(ZipPath, TZipMode.zmWrite);
+      Zip.Add(Payload, 'a\b.txt');
+      Zip.Add(Payload, 'a\.\b.txt');
+      Zip.Close;
+    finally
+      Zip.Free;
+    end;
+    Dest := TPath.Combine(ARoot, 'zip-dot-dup-out');
+    ExpectException(
+      procedure
+      begin
+        Manager.ExtractArchive(ZipPath, Dest);
+      end,
+      'ExtractArchive rejects entries that collide after dot-normalization');
+  finally
+    Manager.Free;
+  end;
+end;
+
+procedure TestLaunchWaitSeam(const ARoot: string);
+var
+  SourceExe, ExePath: string;
+  StartupInfo: TStartupInfo;
+  ProcessInfo: TProcessInformation;
+  CommandLine: string;
+  Job: TPortappixJob;
+  ErrorMessage: string;
+  ExitCode: DWORD;
+  StartedAt, Elapsed: UInt64;
+  Active: DWORD;
+begin
+  SourceExe := TPath.Combine(TPath.GetDirectoryName(ParamStr(0)),
+    'fakeapps\out\SingleInstance\SingleInstance.exe');
+  if not TFile.Exists(SourceExe) then
+  begin
+    Check(False, 'Launch wait: fake app missing (run tests\fakeapps\build.cmd first)');
+    Exit;
+  end;
+  ExePath := TPath.Combine(ARoot, 'wait-seam-app.exe');
+  TFile.Copy(SourceExe, ExePath, True);
+
+  SetEnvironmentVariable('PORTAPPIX_FAKE_HOLD_MS', '700');
+  Job := TPortappixJob.Create;
+  try
+    FillChar(StartupInfo, SizeOf(StartupInfo), 0);
+    StartupInfo.cb := SizeOf(StartupInfo);
+    CommandLine := QuoteArgument(ExePath);
+    UniqueString(CommandLine);
+    Check(CreateProcess(nil, PChar(CommandLine), nil, nil, False, CREATE_NO_WINDOW,
+      nil, nil, StartupInfo, ProcessInfo), 'Launch wait: the fixture process starts');
+    try
+      // Deliberately do NOT assign the process to the job: this is the shape
+      // of the old bug, where the empty job drained instantly and cleanup ran
+      // under a live application.
+      Check(Job.IsValid, 'Launch wait: the job object is valid but empty');
+      Check(Job.ActiveProcessCount(Active) and (Active = 0),
+        'Launch wait: the job really is empty (AssignProcess was not called)');
+
+      StartedAt := GetTickCount64;
+      Check(WaitForLaunchedProcess(ProcessInfo.hProcess, Job, False, ErrorMessage),
+        'Launch wait: an unassigned process is still waited on');
+      Elapsed := GetTickCount64 - StartedAt;
+      Check(Elapsed >= 500,
+        'Launch wait: the wait covered the running process instead of returning instantly');
+      Check(GetExitCodeProcess(ProcessInfo.hProcess, ExitCode) and (ExitCode = 0),
+        'Launch wait: the real exit code is returned (never STILL_ACTIVE)');
+
+      Check(not WaitForLaunchedProcess(0, Job, True, ErrorMessage),
+        'Launch wait: a missing process handle fails closed');
+      Check(not WaitForLaunchedProcess(ProcessInfo.hProcess, nil, True, ErrorMessage),
+        'Launch wait: the job branch refuses a nil job object');
+    finally
+      CloseHandle(ProcessInfo.hThread);
+      CloseHandle(ProcessInfo.hProcess);
+    end;
+  finally
+    Job.Free;
+    SetEnvironmentVariable('PORTAPPIX_FAKE_HOLD_MS', nil);
+  end;
+end;
+
 procedure TestSettings(const ARoot: string);
 var
   Settings: TPortappixSettings;
@@ -4994,8 +6135,9 @@ end;
 function ReleasesJsonFor(const AVersion, ASha256: string; ASize: Int64): string;
 begin
   Result := Format('{"schema":1,"channel":"stable","version":"%s",' +
-    '"url":"https://example.com/portappix.zip","sha256":"%s","size":%d}',
-    [AVersion, ASha256, ASize]);
+    '"url":"https://example.com/portappix.zip","sha256":"%s","size":%d,' +
+    '"releasedAt":"%s"}',
+    [AVersion, ASha256, ASize, DateToISO8601(Now)]);
 end;
 
 procedure BuildLauncherZip(const AZipPath, ANewExeContent: string);
@@ -5256,8 +6398,10 @@ procedure TestOldLauncherRecordAuth(const ARoot: string);var
   OldContent, NewContent, OldHash, RecordJson, Err, RecordedHmac: string;
   OldSize: Int64;
   StampJson: TJSONObject;
-  Key2: TBytes;
+  Key2, RecordKey: TBytes;
   ForeignRecordedAt: string;
+  Schema1Allowed: Boolean;
+  HmacValue: TJSONValue;
 begin
   CacheDir := TPath.Combine(ARoot, 'recordauth-root');
   ForceDirectories(TPath.Combine(CacheDir, 'Cache'));
@@ -5280,23 +6424,58 @@ begin
   Manager := TPortappixUpdateManager.Create(CacheDir);
   try
     // 1. A schema-1 record (no HMAC) is the migration input: it verifies and
-    //    is re-stamped to an authenticated schema-2 record.
+    //    is re-stamped to an authenticated schema-2 record, unless this
+    //    machine already established the migration gate with a legacy key.
+    Schema1Allowed := not InstallationKeyBlobExists(CacheDir);
     WriteTextFile(RecordFile, Format('{"schema":1,"sha256":"%s","size":%d,"version":"0.0.0"}',
       [OldHash, OldSize]));
-    Check(Manager.VerifyOldLauncher(Err),
-      'RecordAuth: schema-1 record verifies as the migration input');
-    RecordJson := TFile.ReadAllText(RecordFile, TEncoding.UTF8);
-    StampJson := TJSONObject.ParseJSONValue(RecordJson) as TJSONObject;
-    try
-      Check((StampJson.FindValue('schema') as TJSONNumber).AsInt = 2,
-        'RecordAuth: verified schema-1 record re-stamped to schema 2');
-      Check((StampJson.FindValue('hmac') <> nil) and
-        (Length(StampJson.FindValue('hmac').Value) = 64),
-        'RecordAuth: re-stamped record carries an HMAC');
-      RecordedHmac := StampJson.FindValue('hmac').Value;
-    finally
-      StampJson.Free;
+    if Schema1Allowed then
+    begin
+      Check(Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-1 record verifies as the migration input');
+      RecordJson := TFile.ReadAllText(RecordFile, TEncoding.UTF8);
+      StampJson := TJSONObject.ParseJSONValue(RecordJson) as TJSONObject;
+      if StampJson = nil then
+      begin
+        Check(False, 'RecordAuth: migrated record remains valid JSON');
+        Exit;
+      end;
+      try
+        Check((StampJson.FindValue('schema') is TJSONNumber) and
+          (TJSONNumber(StampJson.FindValue('schema')).AsInt = 2),
+          'RecordAuth: verified schema-1 record re-stamped to schema 2');
+        HmacValue := StampJson.FindValue('hmac');
+        Check((HmacValue <> nil) and (Length(HmacValue.Value) = 64),
+          'RecordAuth: re-stamped record carries an HMAC');
+        if HmacValue = nil then
+        begin
+          RecordedHmac := '';
+          RecordJson := '';
+        end
+        else
+          RecordedHmac := HmacValue.Value;
+      finally
+        StampJson.Free;
+      end;
+    end
+    else
+    begin
+      Check(not Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-1 record is refused after prior authentication');
+      RecordKey := GetInstallationRollbackKey(CacheDir);
+      ForeignRecordedAt := DateToISO8601(Now);
+      RecordedHmac := ComputeRecordHmac(RecordKey, OldHash, OldSize,
+        '0.0.0', ForeignRecordedAt);
+      RecordJson := Format(
+        '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0",' +
+        '"recordedAt":"%s","hmac":"%s"}',
+        [OldHash, OldSize, ForeignRecordedAt, RecordedHmac]);
+      WriteTextFile(RecordFile, RecordJson);
+      Check(Manager.VerifyOldLauncher(Err),
+        'RecordAuth: schema-2 record verifies when schema-1 migration is closed');
     end;
+    if RecordJson = '' then
+      Exit;
 
     // 2. Tampering any protected field while keeping the HMAC is refused.
     WriteTextFile(RecordFile, Format('{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","hmac":"%s"}',
@@ -5320,13 +6499,8 @@ begin
       'RecordAuth: missing HMAC is reported');
 
     // 4. An HMAC computed with a different key is refused.
-    {$IFDEF PORTAPPIX_TESTCRASH}
-    PortappixRecordKeyPathOverride := TPath.Combine(ARoot, 'recordauth2', 'rollback_key.bin');
-    Key2 := GetRollbackKey;
-    PortappixRecordKeyPathOverride := TPath.Combine(ARoot, 'recordauth-migrate', 'rollback_key.bin');
-    {$ELSE}
-    Key2 := nil;
-    {$ENDIF}
+    SetLength(Key2, 32);
+    FillChar(Key2[0], Length(Key2), $A5);
     ForeignRecordedAt := DateToISO8601(Now);
     WriteTextFile(RecordFile, Format('{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, ForeignRecordedAt,
@@ -5497,7 +6671,7 @@ begin
     WriteTextFile(RecordFile, Format(
       '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, RecordedAt,
-       ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecordedAt)]));
+       ComputeRecordHmac(RollbackTestKey(RootDir), OldHash, OldSize, '0.0.0', RecordedAt)]));
     Check(Manager.VerifyOldLauncher(Err),
       'Concurrent: authenticated baseline record verifies');
 
@@ -5954,6 +7128,35 @@ begin
     end,
     'releases.json rejects size <= 0');
 
+  // Freshness (R32): the signed feed must carry releasedAt and must not be
+  // stale, otherwise a replayed descriptor could drive a downgrade.
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5}');
+    end,
+    'releases.json rejects a missing releasedAt timestamp');
+
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5,"releasedAt":"2020-01-01T00:00:00Z"}');
+    end,
+    'releases.json rejects a stale releasedAt timestamp');
+
+  ExpectException(
+    procedure
+    begin
+      ParseReleasesJson('{"schema":1,"channel":"stable","version":"1.0.0",' +
+        '"url":"https://example.com/x.zip","sha256":"' + StringOfChar('a', 64) +
+        '","size":5,"releasedAt":"not-a-date"}');
+    end,
+    'releases.json rejects a malformed releasedAt timestamp');
+
   // Full swap/confirm/rollback flow against a local zip (no network, no spawn).
   WriteTextFile(TPath.Combine(ARoot, 'Launcher.exe'), 'old-launcher');
   Manager := TPortappixUpdateManager.Create(ARoot);
@@ -6120,14 +7323,24 @@ begin
       JsonObj := TJSONObject.ParseJSONValue(JsonText) as TJSONObject;
       try
         Check(JsonObj <> nil, 'old_launcher.json is valid JSON');
-        Check((JsonObj.FindValue('schema') as TJSONNumber).AsInt = 2,
-          'old_launcher.json schema is 2 (authenticated record)');
-        Check((JsonObj.FindValue('hmac') <> nil) and
-          (Length(JsonObj.FindValue('hmac').Value) = 64),
-          'old_launcher.json carries an HMAC');
-        Check(SameText(JsonObj.FindValue('sha256').Value, OldHash), 'old_launcher.json records correct SHA-256');
-        Check((JsonObj.FindValue('size') as TJSONNumber).AsInt64 = OldSize, 'old_launcher.json records correct size');
-        Check(JsonObj.FindValue('version').Value = '0.0.0', 'old_launcher.json records previous version');
+        if JsonObj <> nil then
+        begin
+          Check((JsonObj.FindValue('schema') is TJSONNumber) and
+            (TJSONNumber(JsonObj.FindValue('schema')).AsInt = 2),
+            'old_launcher.json schema is 2 (authenticated record)');
+          Check((JsonObj.FindValue('hmac') <> nil) and
+            (Length(JsonObj.FindValue('hmac').Value) = 64),
+            'old_launcher.json carries an HMAC');
+          Check((JsonObj.FindValue('sha256') <> nil) and
+            SameText(JsonObj.FindValue('sha256').Value, OldHash),
+            'old_launcher.json records correct SHA-256');
+          Check((JsonObj.FindValue('size') is TJSONNumber) and
+            (TJSONNumber(JsonObj.FindValue('size')).AsInt64 = OldSize),
+            'old_launcher.json records correct size');
+          Check((JsonObj.FindValue('version') <> nil) and
+            (JsonObj.FindValue('version').Value = '0.0.0'),
+            'old_launcher.json records previous version');
+        end;
       finally
         JsonObj.Free;
       end;
@@ -6281,7 +7494,7 @@ begin
       WriteTextFile(RecordFile, Format(
         '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
         [OldHash, OldSize, RecTime,
-         ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecTime)]));
+         ComputeRecordHmac(RollbackTestKey(ARoot), OldHash, OldSize, '0.0.0', RecTime)]));
       Check(Manager.VerifyOldLauncher(Err),
         'VerifyOldLauncher succeeds with authenticated schema-2 record (Err: ' + Err + ')');
       TFile.WriteAllText(OldLauncherExe, OldContent, TEncoding.ASCII);
@@ -6294,7 +7507,7 @@ begin
       WriteTextFile(RecordFile, Format(
         '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
         [OldHash, OldSize, RecTime,
-         ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecTime)]));
+         ComputeRecordHmac(RollbackTestKey(ARoot), OldHash, OldSize, '0.0.0', RecTime)]));
       Check(Manager.VerifyOldLauncher(Err),
         'VerifyOldLauncher succeeds with restored valid record (Err: ' + Err + ')');
       Check(Manager.RollbackToOldLauncher(False), 'Rollback with valid record reports success');
@@ -6332,10 +7545,16 @@ begin
         JsonObj := TJSONObject.ParseJSONValue(JsonText) as TJSONObject;
         try
           Check(JsonObj <> nil, 'Rotated old_launcher.json is valid');
-          Check(SameText(JsonObj.FindValue('sha256').Value, Sha256File(OldLauncherExe).ToLower),
-            'Rotated old_launcher.json records v2 SHA-256');
-          Check(JsonObj.FindValue('version').Value = '1.1.0',
-            'Rotated old_launcher.json records version 1.1.0');
+          if JsonObj <> nil then
+          begin
+            Check((JsonObj.FindValue('sha256') <> nil) and
+              SameText(JsonObj.FindValue('sha256').Value,
+                Sha256File(OldLauncherExe).ToLower),
+              'Rotated old_launcher.json records v2 SHA-256');
+            Check((JsonObj.FindValue('version') <> nil) and
+              (JsonObj.FindValue('version').Value = '1.1.0'),
+              'Rotated old_launcher.json records version 1.1.0');
+          end;
         finally
           JsonObj.Free;
         end;
@@ -6940,7 +8159,7 @@ begin
     WriteTextFile(RecordFile, Format(
       '{"schema":2,"sha256":"%s","size":%d,"version":"0.0.0","recordedAt":"%s","hmac":"%s"}',
       [OldHash, OldSize, RecordedAt,
-       ComputeRecordHmac(GetRollbackKey, OldHash, OldSize, '0.0.0', RecordedAt)]));
+       ComputeRecordHmac(RollbackTestKey(RootDir), OldHash, OldSize, '0.0.0', RecordedAt)]));
     Check(Manager.VerifyOldLauncher(Err),
       'R10: authenticated baseline record verifies');
 
@@ -7924,76 +9143,88 @@ begin
   RecordKeyBasePath := TPath.Combine(Root, 'recordauth1', 'rollback_key.bin');
   PortappixRecordKeyPathOverride := RecordKeyBasePath;
 {$ENDIF}
+  AbortedTests := TStringList.Create;
   try
-    TestTokenExpansion;
-    TestManifestParsing(Root);
-    TestPolicy;
-    TestCatalog(Root);
-    TestCatalogSignatureEnforcement(Root);
-    TestZipExtraction(Root);
-    TestZipBombAndHardening(Root);
-    TestHashing;
-    TestSignatureVerification;
-    TestJournal(Root);
-    TestTransactionPersistence(Root);
-    TestTransactionOrdering(Root);
-    TestRecoveryEngine(Root);
-    TestRecoveryPathSafety(Root);
-    TestLegacyJournal(Root);
-    TestReparseInspection;
-    TestJunctionPreservation(Root);
-    TestJunctionOwnership(Root);
-    TestJunctionRestoration(Root);
+    RunTest('TestTokenExpansion', procedure begin TestTokenExpansion; end);
+    RunTest('TestManifestParsing', procedure begin TestManifestParsing(Root); end);
+    RunTest('TestPolicy', procedure begin TestPolicy; end);
+    RunTest('TestRegistryQuoting', procedure begin TestRegistryQuoting; end);
+    RunTest('TestConsentDescription', procedure begin TestConsentDescription; end);
+    RunTest('TestJunctionAncestorPolicy', procedure begin TestJunctionAncestorPolicy(Root); end);
+    RunTest('TestFileAndRegistryComponents', procedure begin TestFileAndRegistryComponents; end);
+    RunTest('TestCatalog', procedure begin TestCatalog(Root); end);
+    RunTest('TestCatalogFreshnessAndCaps', procedure begin TestCatalogFreshnessAndCaps; end);
+    RunTest('TestCatalogSignatureEnforcement', procedure begin TestCatalogSignatureEnforcement(Root); end);
+    RunTest('TestZipExtraction', procedure begin TestZipExtraction(Root); end);
+    RunTest('TestZipBombAndHardening', procedure begin TestZipBombAndHardening(Root); end);
+    RunTest('TestZipExtractionHardening', procedure begin TestZipExtractionHardening(Root); end);
+    RunTest('TestHashing', procedure begin TestHashing; end);
+    RunTest('TestSignatureVerification', procedure begin TestSignatureVerification; end);
+    RunTest('TestQuoteArgumentAndHex', procedure begin TestQuoteArgumentAndHex; end);
+    RunTest('TestSafeDeleteTree', procedure begin TestSafeDeleteTree(Root); end);
+    RunTest('TestStripArchivePrefixContainment', procedure begin TestStripArchivePrefixContainment(Root); end);
+    RunTest('TestLaunchWaitSeam', procedure begin TestLaunchWaitSeam(Root); end);
+    RunTest('TestJournal', procedure begin TestJournal(Root); end);
+    RunTest('TestTransactionPersistence', procedure begin TestTransactionPersistence(Root); end);
+    RunTest('TestTransactionOrdering', procedure begin TestTransactionOrdering(Root); end);
+    RunTest('TestRecoveryEngine', procedure begin TestRecoveryEngine(Root); end);
+    RunTest('TestRecoveryPathSafety', procedure begin TestRecoveryPathSafety(Root); end);
+    RunTest('TestLegacyJournal', procedure begin TestLegacyJournal(Root); end);
+    RunTest('TestReparseInspection', procedure begin TestReparseInspection; end);
+    RunTest('TestJunctionPreservation', procedure begin TestJunctionPreservation(Root); end);
+    RunTest('TestJunctionOwnership', procedure begin TestJunctionOwnership(Root); end);
+    RunTest('TestJunctionRestoration', procedure begin TestJunctionRestoration(Root); end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestJunctionCrashBoundaries(Root);
+    RunTest('TestJunctionCrashBoundaries', procedure begin TestJunctionCrashBoundaries(Root); end);
 {$ENDIF}
-    TestNativeJunctionLifecycle;
+    RunTest('TestNativeJunctionLifecycle', procedure begin TestNativeJunctionLifecycle; end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestJunctionCrashBeforeIdentityPersisted(Root);
+    RunTest('TestJunctionCrashBeforeIdentityPersisted', procedure begin TestJunctionCrashBeforeIdentityPersisted(Root); end);
 {$ENDIF}
-    TestJunctionOwnershipUnpersistedIdentity(Root);
-    TestNativeJunctionIdentityMandatory;
-    TestRegistryOrdering(Root);
-    TestRegTimeoutAndRecovery(Root);
-    TestRecoveryRegistryFailureSafety(Root);
-    TestUnownedJunctionReviewExperience(Root);
-    TestTraceNoiseFilter;
-    TestTraceSnapshotAndDiff(Root);
-    TestTraceSnapshotCaps(Root);
-    TestTraceSuggestions(Root);
-    TestTraceReports(Root);
-    TestSemVer;
-    TestDataVersion(Root);
-    TestPendingUpdatesAndRollback(Root);
-    TestPendingUpdatesSecurity(Root);
-    TestRollback(Root);
-    TestVendorLinkAppInstallation(Root);
-    TestSettings(Root);
-    TestUpdateManager(Root);
-    TestOldLauncherVerification(Root);
-    TestIsValidSha256Hex;
-    TestRecordAuth(Root);
-    TestInstallationKeyIsolation(Root);
-    TestOldLauncherRecordAuth(Root);
-    TestReviewFailClosed(Root);
-    TestRollbackConcurrentReplacement(Root);
+    RunTest('TestJunctionOwnershipUnpersistedIdentity', procedure begin TestJunctionOwnershipUnpersistedIdentity(Root); end);
+    RunTest('TestNativeJunctionIdentityMandatory', procedure begin TestNativeJunctionIdentityMandatory; end);
+    RunTest('TestRegistryOrdering', procedure begin TestRegistryOrdering(Root); end);
+    RunTest('TestRegTimeoutAndRecovery', procedure begin TestRegTimeoutAndRecovery(Root); end);
+    RunTest('TestRecoveryRegistryFailureSafety', procedure begin TestRecoveryRegistryFailureSafety(Root); end);
+    RunTest('TestCleanupDataSafety', procedure begin TestCleanupDataSafety(Root); end);
+    RunTest('TestUnownedJunctionReviewExperience', procedure begin TestUnownedJunctionReviewExperience(Root); end);
+    RunTest('TestTraceNoiseFilter', procedure begin TestTraceNoiseFilter; end);
+    RunTest('TestTraceSnapshotAndDiff', procedure begin TestTraceSnapshotAndDiff(Root); end);
+    RunTest('TestTraceSnapshotCaps', procedure begin TestTraceSnapshotCaps(Root); end);
+    RunTest('TestTraceSuggestions', procedure begin TestTraceSuggestions(Root); end);
+    RunTest('TestTraceReports', procedure begin TestTraceReports(Root); end);
+    RunTest('TestSemVer', procedure begin TestSemVer; end);
+    RunTest('TestDataVersion', procedure begin TestDataVersion(Root); end);
+    RunTest('TestPendingUpdatesAndRollback', procedure begin TestPendingUpdatesAndRollback(Root); end);
+    RunTest('TestPendingUpdatesSecurity', procedure begin TestPendingUpdatesSecurity(Root); end);
+    RunTest('TestRollback', procedure begin TestRollback(Root); end);
+    RunTest('TestVendorLinkAppInstallation', procedure begin TestVendorLinkAppInstallation(Root); end);
+    RunTest('TestSettings', procedure begin TestSettings(Root); end);
+    RunTest('TestUpdateManager', procedure begin TestUpdateManager(Root); end);
+    RunTest('TestOldLauncherVerification', procedure begin TestOldLauncherVerification(Root); end);
+    RunTest('TestIsValidSha256Hex', procedure begin TestIsValidSha256Hex; end);
+    RunTest('TestRecordAuth', procedure begin TestRecordAuth(Root); end);
+    RunTest('TestInstallationKeyIsolation', procedure begin TestInstallationKeyIsolation(Root); end);
+    RunTest('TestOldLauncherRecordAuth', procedure begin TestOldLauncherRecordAuth(Root); end);
+    RunTest('TestReviewFailClosed', procedure begin TestReviewFailClosed(Root); end);
+    RunTest('TestRollbackConcurrentReplacement', procedure begin TestRollbackConcurrentReplacement(Root); end);
 {$IFDEF PORTAPPIX_TESTINJECT}
-    TestReviewPersistenceFailures(Root);
-    TestUpdateFailureInjection(Root);
-    TestReviewLockInversion(Root);
-    TestRenameByHandleLongPaths(Root);
-    TestLongPathInstallation;
+    RunTest('TestReviewPersistenceFailures', procedure begin TestReviewPersistenceFailures(Root); end);
+    RunTest('TestUpdateFailureInjection', procedure begin TestUpdateFailureInjection(Root); end);
+    RunTest('TestReviewLockInversion', procedure begin TestReviewLockInversion(Root); end);
+    RunTest('TestRenameByHandleLongPaths', procedure begin TestRenameByHandleLongPaths(Root); end);
+    RunTest('TestLongPathInstallation', procedure begin TestLongPathInstallation; end);
     // Phase 2 repro tests (each asserts FIXED behavior; fails pre-fix).
-    TestSchemaDowngradeRefused(Root);
-    TestConcurrentRenameBlocked(Root);
-    TestLauncherNeverMissingDuringSwap(Root);
-    TestReviewRaceCrossInstance(Root);
-    TestKeyCreationRaceSafe(Root);
-    TestCompanionRestoreOnRollback(Root);
-    TestCompanionManifestAfterFinalize(Root);
-    TestCompanionTransferFailureKeepsSources(Root);
-    TestCompanionRestoreFailureKeepsBackups(Root);
-    TestFinalizeResumeCheckpoints(Root);
+    RunTest('TestSchemaDowngradeRefused', procedure begin TestSchemaDowngradeRefused(Root); end);
+    RunTest('TestConcurrentRenameBlocked', procedure begin TestConcurrentRenameBlocked(Root); end);
+    RunTest('TestLauncherNeverMissingDuringSwap', procedure begin TestLauncherNeverMissingDuringSwap(Root); end);
+    RunTest('TestReviewRaceCrossInstance', procedure begin TestReviewRaceCrossInstance(Root); end);
+    RunTest('TestKeyCreationRaceSafe', procedure begin TestKeyCreationRaceSafe(Root); end);
+    RunTest('TestCompanionRestoreOnRollback', procedure begin TestCompanionRestoreOnRollback(Root); end);
+    RunTest('TestCompanionManifestAfterFinalize', procedure begin TestCompanionManifestAfterFinalize(Root); end);
+    RunTest('TestCompanionTransferFailureKeepsSources', procedure begin TestCompanionTransferFailureKeepsSources(Root); end);
+    RunTest('TestCompanionRestoreFailureKeepsBackups', procedure begin TestCompanionRestoreFailureKeepsBackups(Root); end);
+    RunTest('TestFinalizeResumeCheckpoints', procedure begin TestFinalizeResumeCheckpoints(Root); end);
     // Materialize the marker constant into the test-mode binary (byte-scanned
     // by the isolation tests); production binaries contain no reference and
     // therefore no marker bytes.
@@ -8002,16 +9233,19 @@ begin
       (Pos('TESTINJECT', InjectMarkerProbe) > 0),
       'the failure-injection marker constant is present in test builds');
 {$ENDIF}
-    TestReleaseUrlSecurity;
-    TestCliFinalizeArguments;
-    TestFinalizeDoesNotReplaceOwnImage(Root);
-    TestConsent(Root);
+    RunTest('TestReleaseUrlSecurity', procedure begin TestReleaseUrlSecurity; end);
+    RunTest('TestCliFinalizeArguments', procedure begin TestCliFinalizeArguments; end);
+    RunTest('TestFinalizeDoesNotReplaceOwnImage', procedure begin TestFinalizeDoesNotReplaceOwnImage(Root); end);
+    RunTest('TestConsent', procedure begin TestConsent(Root); end);
 {$IFDEF PORTAPPIX_TESTCRASH}
-    TestCrashPointGrammar;
-    TestCrashCheckpointCoverage(Root);
-    TestCrashPointNoOpWithEmpty;
+    RunTest('TestCrashPointGrammar', procedure begin TestCrashPointGrammar; end);
+    RunTest('TestCrashCheckpointCoverage', procedure begin TestCrashCheckpointCoverage(Root); end);
+    RunTest('TestCrashPointNoOpWithEmpty', procedure begin TestCrashPointNoOpWithEmpty; end);
 {$ENDIF}
   finally
+{$IFNDEF PORTAPPIX_TESTCRASH}
+    CleanupRollbackTestKeys(Root);
+{$ENDIF}
     try
       TDirectory.Delete(Root, True);
     except
@@ -8019,6 +9253,13 @@ begin
   end;
 
   Writeln;
+  if AbortedTests.Count > 0 then
+  begin
+    Writeln(Format('%d test(s) aborted by an unexpected exception:', [AbortedTests.Count]));
+    for var Line in AbortedTests do
+      Writeln('  ', Line);
+  end;
+  AbortedTests.Free;
   Writeln(Format('Result: %d passed, %d failed', [Passed, Failed]));
   if Failed > 0 then
     ExitCode := 1

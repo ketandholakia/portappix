@@ -43,12 +43,16 @@ MAX_ENTRIES = 20000
 
 ALLOWED_ENV = {
     "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "HOME", "PATH",
-    "PATHEXT", "COMSPEC", "PROGRAMDATA", "PUBLIC", "XDG_CONFIG_HOME",
+    "PATHEXT", "PROGRAMDATA", "PUBLIC", "XDG_CONFIG_HOME",
     "XDG_DATA_HOME", "XDG_CACHE_HOME", "USERNAME",
 }
-PATH_LIKE_ENV = {"PATH", "PATHEXT"}
+# Mirrors Portappix.Policy: PATH entries must each be rooted at {app}/{data};
+# PATHEXT is a list of extensions (or %PATHEXT%), not directories.
+PATH_LIKE_ENV = {"PATH"}
+PATHEXT_ENTRY_RE = re.compile(r"^\.[A-Za-z0-9_]{1,15}$")
 DENIED_REGISTRY_VENDORS = {
     "microsoft", "classes", "policies", "windows", "windows nt", "currentversion",
+    "wow6432node",
 }
 DENIED_PATH_COMPONENTS = {
     "documents", "desktop", "downloads", "onedrive", "windows", "system32",
@@ -150,6 +154,9 @@ def validate_registry_path(key: str) -> list[str]:
     root, subkey = key.split("\\", 1)
     if root.upper() not in {"HKCU", "HKEY_CURRENT_USER"}:
         return [f"registry path {key!r} must be under HKCU\\Software"]
+    # Keys reach reg.exe on a command line; a quote would split the argument.
+    if '"' in key or any(ord(c) < 32 for c in key):
+        return [f"registry path {key!r} contains a double quote or control character"]
     parts = [part for part in subkey.split("\\") if part]
     if len(parts) < 3 or parts[0].lower() != "software":
         return [
@@ -229,11 +236,29 @@ def validate_environment(env: Any) -> list[str]:
         if ".." in normalize_windows_path(val_str).split("\\") or ".." in val_str:
             errors.append(f"environment variable {name!r} contains path traversal")
             continue
-        if name.upper() in PATH_LIKE_ENV:
-            if "{app}" not in val_str.lower() and "{data}" not in val_str.lower():
+        if name.upper() == "PATH":
+            entries = [e.strip() for e in val_str.split(";") if e.strip()]
+            if not entries:
                 errors.append(
                     f"path-like environment variable {name!r} must reference {{app}} or {{data}}"
                 )
+            for entry in entries:
+                unquoted = entry[1:-1].strip() if len(entry) >= 2 and entry[0] == entry[-1] == '"' else entry
+                low = unquoted.lower()
+                if not (low in ("{app}", "{data}") or
+                        low.startswith(("{app}\\", "{data}\\", "{app}/", "{data}/"))):
+                    errors.append(
+                        f"PATH entry {entry!r} must be rooted at {{app}} or {{data}}"
+                    )
+        elif name.upper() == "PATHEXT":
+            entries = [e.strip() for e in val_str.split(";") if e.strip()]
+            if not entries:
+                errors.append(f"environment variable {name!r} must not be empty")
+            for entry in entries:
+                if entry.upper() != "%PATHEXT%" and not PATHEXT_ENTRY_RE.match(entry):
+                    errors.append(
+                        f"PATHEXT entry {entry!r} must be a file extension such as '.exe'"
+                    )
     return errors
 
 
@@ -486,7 +511,7 @@ def validate_recipe_provenance(apps: list[Any], recipe_schema_path: Path) -> int
 
 def verify_catalog_signature(catalog_path: Path, signature_path: Path, public_key_path: Path) -> bool:
     try:
-        from sign_catalog import load_public_key, verify_bytes
+        from sign_catalog import CATALOG_DOMAIN, load_public_key, verify_bytes
     except ImportError:
         print("ERROR: cryptography package required to verify catalog signature. Run: pip install cryptography")
         return False
@@ -499,12 +524,12 @@ def verify_catalog_signature(catalog_path: Path, signature_path: Path, public_ke
         return False
 
     data = catalog_path.read_bytes()
-    digest_hex = hashlib.sha256(data).hexdigest()
+    digest_hex = hashlib.sha256(CATALOG_DOMAIN + data).hexdigest()
     print(f"Verifying catalog signature ({signature_path.name}, SHA-256: {digest_hex})...")
     try:
         key = load_public_key(public_key_path)
         sig = signature_path.read_bytes()
-        if not verify_bytes(data, sig, key):
+        if not verify_bytes(data, sig, key, CATALOG_DOMAIN):
             print(f"ERROR: Signature verification FAILED for {catalog_path}")
             return False
         print(f"Signature verification: OK ({signature_path})")

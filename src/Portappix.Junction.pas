@@ -23,6 +23,7 @@ interface
 uses
   Winapi.Windows,
   System.SysUtils,
+  System.Classes,
   System.IOUtils,
   Portappix.Common;
 
@@ -37,9 +38,15 @@ const
   ReparseHeaderSize = SizeOf(ULONG) + SizeOf(USHORT) * 2;
   // Minimum bytes needed to read the header plus the tag-specific fields.
   MinReparseBufferSize = ReparseHeaderSize + SizeOf(USHORT) * 4;
+  // Where each tag's PathBuffer begins: mount points follow the four USHORT
+  // name fields directly; symbolic links have an extra ULONG Flags first.
+  MountPointPathBufferOffset = MinReparseBufferSize;
+  SymlinkPathBufferOffset = MinReparseBufferSize + SizeOf(ULONG);
   MaxReparseDataSize = 16 * 1024;
 
 type
+  EPortappixJunctionError = class(Exception);
+
   // The Microsoft reparse-data layout shared by mount points and symlinks;
   // exposed for callers that feed synthetic buffers to ParseReparseBuffer.
   TReparseDataBuffer = record
@@ -85,8 +92,15 @@ function GetJunctionTarget(const AJunctionPath: string): string;
 function InspectPath(const APath: string): TPortappixPathInspection;
 function ParseReparseBuffer(const AData: TBytes; const APath: string;
   var AInspection: TPortappixPathInspection): Boolean;
+function ResolvePhysicalPath(const APath: string; out AResolvedPath,
+  AErrorMessage: string): Boolean;
 function CreateJunction(const AJunctionPath, ATargetPath: string): Boolean;
 function DeleteJunction(const AJunctionPath: string): Boolean;
+/// Recursively deletes ADir without ever following a reparse point: junctions
+/// and symbolic links inside the tree are removed as links, so the delete can
+/// never escape into their targets. Raises EPortappixJunctionError when a
+/// step fails; a missing path is not an error.
+procedure SafeDeleteTree(const ADir: string);
 
 implementation
 
@@ -107,6 +121,10 @@ type
     PathBuffer: array[0..0] of WCHAR;
   end;
   PReparseDataBufferPriv = ^TReparseDataBufferPriv;
+
+function GetFinalPathNameByHandlePortappix(AHandle: THandle;
+  AFilePath: PWideChar; AFilePathLength, AFlags: DWORD): DWORD; stdcall;
+  external 'kernel32.dll' name 'GetFinalPathNameByHandleW';
 
 function IsReparsePoint(const APath: string): Boolean;
 var
@@ -178,18 +196,23 @@ var
   BufferEnd: Integer;
   SubstituteName, PrintName: string;
 
-  function ReadName(AOffset, ALength: USHORT): string;
-  var
-    Text: string;
+  // APathBufferOffset is where the tag's PathBuffer starts inside AData:
+  // mount points have 4 USHORT fields after the header (offset 16); symbolic
+  // links carry an extra ULONG Flags field (offset 20). Name offsets and
+  // lengths are byte counts relative to that PathBuffer.
+  function ReadName(APathBufferOffset: Integer; AOffset, ALength: USHORT): string;
   begin
     Result := '';
     if ALength = 0 then
       Exit;
-    if (16 + Integer(AOffset) + Integer(ALength)) > BufferEnd then
+    if Odd(ALength) then
+      raise ERangeError.Create('reparse name length is not a whole number of characters');
+    if (APathBufferOffset + Integer(AOffset) + Integer(ALength)) > BufferEnd then
       raise ERangeError.Create('reparse name exceeds the reparse buffer');
-    Text := PWChar(PByte(@Data.PathBuffer[0]) + AOffset);
-    SetLength(Text, ALength div SizeOf(WCHAR));
-    Result := Text;
+    // Copy exactly ALength bytes. The names carry no terminator, so scanning
+    // for one would read past the end of the buffer.
+    SetString(Result, PWideChar(PByte(@AData[0]) + APathBufferOffset + AOffset),
+      ALength div SizeOf(WCHAR));
   end;
 
 begin
@@ -226,8 +249,10 @@ begin
   if Data.ReparseTag = IO_REPARSE_TAG_MOUNT_POINT then
   begin
     try
-      SubstituteName := ReadName(Data.SubstituteNameOffset, Data.SubstituteNameLength);
-      PrintName := ReadName(Data.PrintNameOffset, Data.PrintNameLength);
+      SubstituteName := ReadName(MountPointPathBufferOffset,
+        Data.SubstituteNameOffset, Data.SubstituteNameLength);
+      PrintName := ReadName(MountPointPathBufferOffset,
+        Data.PrintNameOffset, Data.PrintNameLength);
     except
       on E: ERangeError do
       begin
@@ -250,9 +275,17 @@ begin
 
   if Data.ReparseTag = IO_REPARSE_TAG_SYMLINK then
   begin
+    if Length(AData) < SymlinkPathBufferOffset then
+    begin
+      AInspection.ErrorMessage := Format(
+        'the symbolic-link reparse buffer is too small (%d bytes)', [Length(AData)]);
+      Exit;
+    end;
     try
-      SubstituteName := ReadName(Data.SubstituteNameOffset, Data.SubstituteNameLength);
-      PrintName := ReadName(Data.PrintNameOffset, Data.PrintNameLength);
+      SubstituteName := ReadName(SymlinkPathBufferOffset,
+        Data.SubstituteNameOffset, Data.SubstituteNameLength);
+      PrintName := ReadName(SymlinkPathBufferOffset,
+        Data.PrintNameOffset, Data.PrintNameLength);
     except
       on E: ERangeError do
       begin
@@ -355,6 +388,111 @@ begin
   end;
 end;
 
+function ResolvePhysicalPath(const APath: string; out AResolvedPath,
+  AErrorMessage: string): Boolean;
+var
+  Candidate: string;
+  MissingSuffix: string;
+  ParentPath: string;
+  FinalPath: string;
+  Buffer: string;
+  CharacterCount: DWORD;
+  Attributes: DWORD;
+  LastError: DWORD;
+  Handle: THandle;
+  Info: TByHandleFileInformation;
+begin
+  Result := False;
+  AResolvedPath := '';
+  AErrorMessage := '';
+  if APath.Trim = '' then
+  begin
+    AErrorMessage := 'the path is empty';
+    Exit;
+  end;
+
+  Candidate := TPath.GetFullPath(APath);
+  MissingSuffix := '';
+  while Candidate <> '' do
+  begin
+    Handle := CreateFile(PChar(Candidate), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if Handle <> INVALID_HANDLE_VALUE then
+    begin
+      try
+        if not GetFileInformationByHandle(Handle, Info) then
+        begin
+          LastError := GetLastError;
+          AErrorMessage := Format('unable to inspect "%s" (error %u: %s)',
+            [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+          Exit;
+        end;
+        Attributes := Info.dwFileAttributes;
+        if (Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        begin
+          AErrorMessage := Format('existing ancestor "%s" is not a directory.',
+            [Candidate]);
+          Exit;
+        end;
+
+        SetLength(Buffer, 32768);
+        CharacterCount := GetFinalPathNameByHandlePortappix(Handle,
+          PWideChar(Buffer), Length(Buffer), 0);
+        if (CharacterCount = 0) or (CharacterCount >= DWORD(Length(Buffer))) then
+        begin
+          LastError := GetLastError;
+          if LastError = ERROR_SUCCESS then
+            AErrorMessage := Format('the resolved path for "%s" is too long.',
+              [Candidate])
+          else
+            AErrorMessage := Format('unable to resolve "%s" (error %u: %s)',
+              [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+          Exit;
+        end;
+        SetLength(Buffer, CharacterCount);
+        FinalPath := Buffer;
+        if SameText(Copy(FinalPath, 1, 8), '\\?\UNC\') then
+          FinalPath := '\\' + Copy(FinalPath, 9, MaxInt)
+        else if SameText(Copy(FinalPath, 1, 4), '\\?\') then
+          Delete(FinalPath, 1, 4);
+
+        if MissingSuffix <> '' then
+          FinalPath := TPath.Combine(FinalPath, MissingSuffix);
+        AResolvedPath := TPath.GetFullPath(FinalPath);
+        Result := True;
+        Exit;
+      finally
+        CloseHandle(Handle);
+      end;
+    end;
+
+    LastError := GetLastError;
+    if (LastError <> ERROR_FILE_NOT_FOUND) and (LastError <> ERROR_PATH_NOT_FOUND) then
+    begin
+      AErrorMessage := Format('unable to open existing ancestor "%s" (error %u: %s)',
+        [Candidate, LastError, SysErrorMessage(Integer(LastError))]);
+      Exit;
+    end;
+
+    ParentPath := TPath.GetDirectoryName(Candidate);
+    if (ParentPath = '') or SameText(ParentPath, Candidate) then
+    begin
+      AErrorMessage := Format('no existing directory ancestor could be resolved for "%s".',
+        [APath]);
+      Exit;
+    end;
+    if MissingSuffix = '' then
+      MissingSuffix := TPath.GetFileName(Candidate)
+    else
+      MissingSuffix := TPath.Combine(TPath.GetFileName(Candidate), MissingSuffix);
+    Candidate := ParentPath;
+  end;
+
+  AErrorMessage := Format('no existing directory ancestor could be resolved for "%s".',
+    [APath]);
+end;
+
 function CreateJunction(const AJunctionPath, ATargetPath: string): Boolean;
 var
   Handle: THandle;
@@ -436,6 +574,100 @@ begin
 
   if Result then
     Result := RemoveDir(AJunctionPath);
+end;
+
+/// Removes one object without following a reparse point. Read-only attributes
+/// are cleared first so an extracted read-only file cannot wedge a cleanup.
+function DeletePathShallow(const APath: string; AAttributes: DWORD): Boolean;
+begin
+  if (AAttributes and FILE_ATTRIBUTE_READONLY) <> 0 then
+    SetFileAttributes(PChar(APath), AAttributes and not FILE_ATTRIBUTE_READONLY);
+  if (AAttributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+    Result := RemoveDirectory(PChar(APath))
+  else
+    Result := DeleteFile(PChar(APath));
+end;
+
+procedure SafeDeleteTree(const ADir: string);
+var
+  Attributes: DWORD;
+  LastError: DWORD;
+  SearchRec: TSearchRec;
+  Children: TStringList;
+  ChildPath: string;
+begin
+  if ADir.Trim = '' then
+    raise EPortappixJunctionError.Create('Refusing to delete an empty path.');
+
+  Attributes := GetFileAttributes(PChar(ADir));
+  if Attributes = INVALID_FILE_ATTRIBUTES then
+  begin
+    LastError := GetLastError;
+    if (LastError = ERROR_FILE_NOT_FOUND) or (LastError = ERROR_PATH_NOT_FOUND) then
+      Exit;
+    raise EPortappixJunctionError.CreateFmt(
+      'Unable to inspect path "%s" before deleting it (error %u: %s).',
+      [ADir, LastError, SysErrorMessage(Integer(LastError))]);
+  end;
+
+  if (Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+  begin
+    // A junction is removed with FSCTL_DELETE_REPARSE_POINT (the link only,
+    // never its target). Any other reparse point falls back to the primitive
+    // that operates on the link itself, again never on the target.
+    if ((Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and DeleteJunction(ADir) then
+      Exit;
+    if not DeletePathShallow(ADir, Attributes) then
+      raise EPortappixJunctionError.CreateFmt(
+        'Unable to remove the reparse point "%s": %s',
+        [ADir, SysErrorMessage(Integer(GetLastError))]);
+    Exit;
+  end;
+
+  if (Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+  begin
+    if not DeletePathShallow(ADir, Attributes) then
+      raise EPortappixJunctionError.CreateFmt('Unable to delete the file "%s": %s',
+        [ADir, SysErrorMessage(Integer(GetLastError))]);
+    Exit;
+  end;
+
+  // Snapshot the children first: deleting while an enumeration is open is
+  // unreliable on some file systems.
+  Children := TStringList.Create;
+  try
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, SearchRec) = 0 then
+    try
+      repeat
+        if (SearchRec.Name <> '.') and (SearchRec.Name <> '..') then
+          Children.Add(SearchRec.Name);
+      until FindNext(SearchRec) <> 0;
+    finally
+      FindClose(SearchRec);
+    end;
+
+    for var Name in Children do
+    begin
+      ChildPath := TPath.Combine(ADir, Name);
+      SafeDeleteTree(ChildPath);
+    end;
+  finally
+    Children.Free;
+  end;
+
+  Attributes := GetFileAttributes(PChar(ADir));
+  if Attributes = INVALID_FILE_ATTRIBUTES then
+  begin
+    LastError := GetLastError;
+    if (LastError = ERROR_FILE_NOT_FOUND) or (LastError = ERROR_PATH_NOT_FOUND) then
+      Exit;
+    raise EPortappixJunctionError.CreateFmt(
+      'Unable to inspect path "%s" after deleting its children (error %u: %s).',
+      [ADir, LastError, SysErrorMessage(Integer(LastError))]);
+  end;
+  if not DeletePathShallow(ADir, Attributes) then
+    raise EPortappixJunctionError.CreateFmt('Unable to delete the directory "%s": %s',
+      [ADir, SysErrorMessage(Integer(GetLastError))]);
 end;
 
 end.

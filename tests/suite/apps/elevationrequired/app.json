@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "elevationrequired",
+  "name": "Fake Elevation Required",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "elevationrequired.exe"
+}

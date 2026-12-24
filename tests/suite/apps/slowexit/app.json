@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "slowexit",
+  "name": "Fake Slow Exit",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "slowexit.exe"
+}

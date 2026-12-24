@@ -220,6 +220,7 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
             "url"     = "http://127.0.0.1:8080/$ZipName"
             "sha256"  = $ZipSha256
             "size"    = $ZipSize
+            "releasedAt" = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             "notes"   = "Release $Version automated sandbox test fixture"
         }
         $JsonText = ($JsonObj | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"
@@ -228,7 +229,7 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
 
         # Sign with throwaway key
         $SigPath = "$FeedJsonPath.sig"
-        & $PythonExe (Join-Path $RepoRoot "scripts\sign_catalog.py") --catalog $FeedJsonPath --key $PrivateKeyPem --public-key $PublicKeyPem --signature $SigPath
+        & $PythonExe (Join-Path $RepoRoot "scripts\sign_catalog.py") --catalog $FeedJsonPath --key $PrivateKeyPem --public-key $PublicKeyPem --signature $SigPath --domain releases
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to sign feed $FeedJsonPath"
         }

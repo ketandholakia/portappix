@@ -16,6 +16,7 @@ uses
   System.Generics.Defaults,
   Portappix.Common,
   Portappix.Catalog,
+  Portappix.Junction,
   Portappix.Manifest,
   Portappix.Policy,
   Portappix.Process,
@@ -45,6 +46,9 @@ type
     procedure AtomicSwap(const ATempDir, AFinalDir, APrevDir: string);
     function SanitizeFileComponent(const AValue: string): string;
     procedure ValidateExtractedManifest(const AppDef: TCatalogApp; const ATempDir: string);
+    /// Applies the pending queue against an already verified catalog.
+    procedure ApplyPendingQueue(const ACatalog: TPortappixCatalog;
+      const AProgress: TDownloadProgressEvent);
     function PendingFile: string;
     function LoadPendingUpdates: TObjectList<TCatalogApp>;
     procedure SavePendingUpdates(const AUpdates: TObjectList<TCatalogApp>);
@@ -56,6 +60,13 @@ type
     procedure QueueUpdate(const AppDef: TCatalogApp);
     procedure RemovePendingUpdate(const AAppId: string);
     procedure ApplyPendingUpdates(const AProgress: TDownloadProgressEvent = nil);
+{$IFDEF PORTAPPIX_TESTUPDATE}
+    /// Test-only: applies the queue against a caller-supplied catalog so the
+    /// apply logic can be exercised without a signing key. Never compiled
+    /// into a release build; production always verifies the on-disk catalog.
+    procedure ApplyPendingUpdatesAgainstCatalog(const ACatalog: TPortappixCatalog;
+      const AProgress: TDownloadProgressEvent = nil);
+{$ENDIF}
     function PendingUpdateIds: TArray<string>;
     function HasPendingUpdate(const AAppId: string): Boolean;
     procedure ValidateUpdateAllowed(const AIncoming: TPortappixManifest);
@@ -69,6 +80,13 @@ type
     property MaxZipEntryBytesCap: Int64 read FMaxZipEntryBytes write FMaxZipEntryBytes;
     property MaxZipUncompressedBytesCap: Int64 read FMaxZipUncompressedBytes write FMaxZipUncompressedBytes;
   end;
+
+/// Moves the contents of <ADestDir>\<APrefix> up into ADestDir and removes the
+/// emptied prefix tree. The catalog already validates the prefix; this
+/// function independently re-checks containment so a hand-built TCatalogApp
+/// can never make it walk outside the install folder.
+procedure StripArchivePrefix(const ADestDir, APrefix: string;
+  const ALog: TProc<string> = nil);
 
 const
   MaxZipEntries = 20000;
@@ -249,6 +267,28 @@ begin
   Result := False;
 end;
 
+function NormalizeZipEntryKey(const AFileName: string): string;
+var
+  Part: string;
+begin
+  // Collapse "a\b", "a\.\b" and "a\\b" to one key so a package cannot
+  // smuggle two entries that resolve to the same path. Traversal is rejected
+  // outright, independently of IsZipSlip.
+  Result := '';
+  for Part in AFileName.Split(['\', '/']) do
+  begin
+    if Part = '..' then
+      raise EPortappixPackageError.CreateFmt(
+        'Zip entry "%s" contains path traversal (..); refusing to extract.', [AFileName]);
+    if (Part = '') or (Part = '.') then
+      Continue;
+    if Result <> '' then
+      Result := Result + '\';
+    Result := Result + Part;
+  end;
+  Result := Result.ToLower;
+end;
+
 procedure TPortappixPackageManager.ExtractArchive(const AZipFile, ADestinationDir: string);
 var
   Zip: TZipFile;
@@ -270,7 +310,7 @@ var
   TotalCap: Int64;
 begin
   if TDirectory.Exists(ADestinationDir) then
-    TDirectory.Delete(ADestinationDir, True);
+    SafeDeleteTree(ADestinationDir);
   ForceDirectories(ADestinationDir);
 
   EntryCap := FMaxZipEntryBytes;
@@ -323,10 +363,28 @@ begin
             FileName := StringReplace(Zip.FileNames[Index], '/', '\', [rfReplaceAll]);
             if (FileName = '') or FileName.EndsWith('\') then
             begin
-              if (FileName <> '') and IsZipSlip(ADestinationDir, FileName) then
-                raise EPortappixPackageError.CreateFmt('Unsafe zip entry path: "%s".', [FileName]);
               if FileName <> '' then
+              begin
+                if IsZipSlip(ADestinationDir, FileName) then
+                  raise EPortappixPackageError.CreateFmt('Unsafe zip entry path: "%s".', [FileName]);
+                // Directory entries get the same hardening as files: no ADS
+                // separators, no reserved device names, and duplicate/case/
+                // dot-colliding directory names are rejected.
+                if FileName.IndexOf(':') >= 0 then
+                  raise EPortappixPackageError.CreateFmt(
+                    'Zip entry "%s" contains Alternate Data Stream separator (:); refusing to extract.', [FileName]);
+                for var Component in FileName.Split(['\']) do
+                  if IsReservedDeviceName(Component) then
+                    raise EPortappixPackageError.CreateFmt(
+                      'Zip entry "%s" contains reserved Windows device name; refusing to extract.', [FileName]);
+                SeenKey := NormalizeZipEntryKey(FileName);
+                if (SeenKey <> '') and SeenEntries.ContainsKey(SeenKey) then
+                  raise EPortappixPackageError.CreateFmt(
+                    'Duplicate or case-colliding zip entry: "%s".', [FileName]);
+                if SeenKey <> '' then
+                  SeenEntries.Add(SeenKey, Index);
                 ForceDirectories(TPath.Combine(ADestinationDir, FileName));
+              end;
               Continue;
             end;
 
@@ -339,7 +397,7 @@ begin
                 raise EPortappixPackageError.CreateFmt(
                   'Zip entry "%s" contains reserved Windows device name; refusing to extract.', [FileName]);
 
-            SeenKey := FileName.ToLower;
+            SeenKey := NormalizeZipEntryKey(FileName);
             if SeenEntries.ContainsKey(SeenKey) then
               raise EPortappixPackageError.CreateFmt(
                 'Duplicate or case-colliding zip entry: "%s".', [FileName]);
@@ -427,7 +485,7 @@ procedure TPortappixPackageManager.DeleteDirectoryQuiet(const ADirectory: string
 begin
   try
     if TDirectory.Exists(ADirectory) then
-      TDirectory.Delete(ADirectory, True);
+      SafeDeleteTree(ADirectory);
   except
     on E: Exception do
       Log(Format('Unable to delete directory "%s": %s', [ADirectory, E.Message]));
@@ -450,7 +508,7 @@ procedure TPortappixPackageManager.AtomicSwap(const ATempDir, AFinalDir,
 begin
   // Keep exactly one previous generation so an update can be rolled back.
   if TDirectory.Exists(APrevDir) then
-    TDirectory.Delete(APrevDir, True);
+    SafeDeleteTree(APrevDir);
 
   if TDirectory.Exists(AFinalDir) then
   begin
@@ -543,41 +601,89 @@ begin
       [AIncoming.Id, InstalledDataVersion, AIncoming.DataVersion]);
 end;
 
-procedure StripArchivePrefix(const ADestDir, APrefix: string);
+procedure StripArchivePrefix(const ADestDir, APrefix: string;
+  const ALog: TProc<string>);
 var
-  CleanPrefix, PrefixDir, CurDir, ParentDir: string;
+  CleanPrefix, DestRoot, PrefixDir, CurDir, ParentDir: string;
+
+  procedure Fail(const AMessage: string);
+  begin
+    if Assigned(ALog) then
+      ALog(AMessage);
+    raise EPortappixPackageError.Create(AMessage);
+  end;
+
 begin
-  CleanPrefix := APrefix.Trim.Replace('/', '\').Trim(['\']);
+  // Reject rooted or ambiguous prefixes BEFORE any normalization can hide
+  // them (the old code trimmed leading separators, turning "\x" into "x").
+  CleanPrefix := APrefix.Trim;
   if CleanPrefix = '' then
     Exit;
-  PrefixDir := TPath.Combine(ADestDir, CleanPrefix);
-  if TDirectory.Exists(PrefixDir) then
+  if (Length(CleanPrefix) >= 2) and (CleanPrefix[2] = ':') then
+    Fail(Format('Refusing to strip archive prefix "%s": drive-letter prefixes are not allowed.',
+      [APrefix]));
+  if (CleanPrefix[1] = '\') or (CleanPrefix[1] = '/') then
+    Fail(Format('Refusing to strip archive prefix "%s": absolute prefixes are not allowed.',
+      [APrefix]));
+  if CleanPrefix.IndexOf(':') >= 0 then
+    Fail(Format('Refusing to strip archive prefix "%s": the prefix must not contain ":".',
+      [APrefix]));
+
+  CleanPrefix := CleanPrefix.Replace('/', '\');
+  while (Length(CleanPrefix) > 0) and (CleanPrefix[Length(CleanPrefix)] = '\') do
+    Delete(CleanPrefix, Length(CleanPrefix), 1);
+  if CleanPrefix = '' then
+    Exit;
+  for var Part in CleanPrefix.Split(['\']) do
+    if (Part = '') or (Part = '.') or (Part = '..') then
+      Fail(Format('Refusing to strip archive prefix "%s": the prefix must be a plain relative path.',
+        [APrefix]));
+
+  DestRoot := TrimTrailingPathDelimiter(TPath.GetFullPath(ADestDir));
+  PrefixDir := TrimTrailingPathDelimiter(TPath.GetFullPath(
+    TPath.Combine(DestRoot, CleanPrefix)));
+
+  // Defense in depth: the catalog rejects rooted prefixes and traversal, but
+  // a directly constructed TCatalogApp must not escape the destination either.
+  if SameText(PrefixDir, DestRoot) or not IsPathUnder(PrefixDir, DestRoot) then
+    Fail(Format('Refusing to strip archive prefix "%s": "%s" is not inside "%s".',
+      [APrefix, PrefixDir, DestRoot]));
+
+  if not TDirectory.Exists(PrefixDir) then
+    Exit;
+
+  for var FilePath in TDirectory.GetFiles(PrefixDir) do
   begin
-    for var FilePath in TDirectory.GetFiles(PrefixDir) do
-    begin
-      var Target := TPath.Combine(ADestDir, TPath.GetFileName(FilePath));
-      if TFile.Exists(Target) then
-        TFile.Delete(Target);
-      TFile.Move(FilePath, Target);
+    var Target := TPath.Combine(DestRoot, TPath.GetFileName(FilePath));
+    if TFile.Exists(Target) then
+      TFile.Delete(Target);
+    TFile.Move(FilePath, Target);
+  end;
+  for var SubDir in TDirectory.GetDirectories(PrefixDir) do
+  begin
+    var TargetDir := TPath.Combine(DestRoot, TPath.GetFileName(SubDir));
+    if TDirectory.Exists(TargetDir) then
+      SafeDeleteTree(TargetDir);
+    TDirectory.Move(SubDir, TargetDir);
+  end;
+
+  // Remove the now-empty prefix chain, never ascending past ADestDir. The
+  // loop is containment-driven, not driven by name equality alone.
+  CurDir := PrefixDir;
+  while IsPathUnder(CurDir, DestRoot) and not SameText(CurDir, DestRoot) do
+  begin
+    ParentDir := TPath.GetDirectoryName(CurDir);
+    try
+      if TDirectory.Exists(CurDir) then
+        SafeDeleteTree(CurDir);
+    except
+      on E: Exception do
+        Fail(Format('Unable to remove the stripped prefix directory "%s": %s',
+          [CurDir, E.Message]));
     end;
-    for var SubDir in TDirectory.GetDirectories(PrefixDir) do
-    begin
-      var TargetDir := TPath.Combine(ADestDir, TPath.GetFileName(SubDir));
-      if TDirectory.Exists(TargetDir) then
-        TDirectory.Delete(TargetDir, True);
-      TDirectory.Move(SubDir, TargetDir);
-    end;
-    CurDir := PrefixDir;
-    while (CurDir <> '') and not SameText(CurDir, ADestDir) do
-    begin
-      ParentDir := TPath.GetDirectoryName(CurDir);
-      try
-        if TDirectory.Exists(CurDir) then
-          TDirectory.Delete(CurDir, True);
-      except
-      end;
-      CurDir := ParentDir;
-    end;
+    if (ParentDir = '') or SameText(ParentDir, CurDir) then
+      Break;
+    CurDir := ParentDir;
   end;
 end;
 
@@ -966,9 +1072,59 @@ end;
 procedure TPortappixPackageManager.ApplyPendingUpdates(
   const AProgress: TDownloadProgressEvent);
 var
-  Pending: TObjectList<TCatalogApp>;
   Catalog: TPortappixCatalog;
   CatalogPath: string;
+begin
+  if Length(PendingUpdateIds) = 0 then
+    Exit;
+
+  CatalogPath := TPath.Combine(FRootPath, 'catalog.json');
+  if not TFile.Exists(CatalogPath) then
+    CatalogPath := TPath.Combine(FCacheDir, 'catalog.json');
+
+  if not TFile.Exists(CatalogPath) then
+  begin
+    Log(Format('Catalog file not found at "%s"; keeping pending updates queue.', [CatalogPath]));
+    Exit;
+  end;
+
+  Catalog := TPortappixCatalog.Create;
+  try
+    try
+      Catalog.LoadFromFile(CatalogPath);
+      if not Catalog.SignatureVerified then
+      begin
+        Log('Catalog signature could not be verified; keeping pending updates queue.');
+        Exit;
+      end;
+    except
+      on E: Exception do
+      begin
+        Log(Format('Unable to verify pending updates against catalog: %s', [E.Message]));
+        Exit;
+      end;
+    end;
+
+    ApplyPendingQueue(Catalog, AProgress);
+  finally
+    Catalog.Free;
+  end;
+end;
+
+{$IFDEF PORTAPPIX_TESTUPDATE}
+procedure TPortappixPackageManager.ApplyPendingUpdatesAgainstCatalog(
+  const ACatalog: TPortappixCatalog; const AProgress: TDownloadProgressEvent);
+begin
+  if ACatalog = nil then
+    raise EPortappixPackageError.Create('Catalog must not be nil.');
+  ApplyPendingQueue(ACatalog, AProgress);
+end;
+{$ENDIF}
+
+procedure TPortappixPackageManager.ApplyPendingQueue(
+  const ACatalog: TPortappixCatalog; const AProgress: TDownloadProgressEvent);
+var
+  Pending: TObjectList<TCatalogApp>;
   CatalogApp: TCatalogApp;
   InstalledManifestPath: string;
   Installed: TPortappixManifest;
@@ -978,104 +1134,74 @@ begin
     if Pending.Count = 0 then
       Exit;
 
-    CatalogPath := TPath.Combine(FRootPath, 'catalog.json');
-    if not TFile.Exists(CatalogPath) then
-      CatalogPath := TPath.Combine(FCacheDir, 'catalog.json');
-
-    if not TFile.Exists(CatalogPath) then
+    // Iterate downwards: applied or dropped entries are removed from the same list.
+    for var Index := Pending.Count - 1 downto 0 do
     begin
-      Log(Format('Catalog file not found at "%s"; keeping pending updates queue.', [CatalogPath]));
-      Exit;
-    end;
+      var Def := Pending[Index];
 
-    Catalog := TPortappixCatalog.Create;
-    try
-      try
-        Catalog.LoadFromFile(CatalogPath);
-        if not Catalog.SignatureVerified then
-        begin
-          Log('Catalog signature could not be verified; keeping pending updates queue.');
-          Exit;
+      CatalogApp := ACatalog.FindById(Def.Id);
+      if CatalogApp = nil then
+      begin
+        Log(Format('Pending update for "%s" is not in the signed catalog; discarding.', [Def.Id]));
+        Pending.Delete(Index);
+        SavePendingUpdates(Pending);
+        Continue;
+      end;
+
+      InstalledManifestPath := TPath.Combine(FAppsDir,
+        SanitizeFileComponent(CatalogApp.Id) + '\app.json');
+      if TFile.Exists(InstalledManifestPath) then
+      begin
+        Installed := nil;
+        try
+          try
+            Installed := TPortappixManifest.LoadFromFile(InstalledManifestPath);
+            var IsNoNewer := False;
+            if (Installed.Version <> '') and (CatalogApp.Version <> '') then
+            begin
+              var CatVer, InstVer: TPortappixSemVer;
+              if TPortappixSemVer.TryParse(CatalogApp.Version, CatVer) and
+                 TPortappixSemVer.TryParse(Installed.Version, InstVer) then
+                IsNoNewer := TPortappixSemVer.Compare(CatVer, InstVer) <= 0
+              else
+                IsNoNewer := SameText(CatalogApp.Version, Installed.Version);
+            end;
+            if IsNoNewer then
+            begin
+              Log(Format('Pending update for "%s" skipped: catalog version %s is no newer than installed version %s.',
+                [CatalogApp.Id, CatalogApp.Version, Installed.Version]));
+              Pending.Delete(Index);
+              SavePendingUpdates(Pending);
+              Continue;
+            end;
+          except
+            on E: Exception do
+              Log(Format('Could not read installed manifest for "%s": %s', [CatalogApp.Id, E.Message]));
+          end;
+        finally
+          Installed.Free;
         end;
+      end;
+
+      if IsAppRunning(FRootPath, CatalogApp.Id) then
+      begin
+        Log(Format('"%s" is still running; keeping its queued update to %s.',
+          [CatalogApp.Id, CatalogApp.Version]));
+        Continue;
+      end;
+
+      try
+        Log(Format('Applying the queued update for "%s" to %s using catalog URL %s and hash %s.',
+          [CatalogApp.Id, CatalogApp.Version, CatalogApp.Url, CatalogApp.Sha256]));
+        InstallApp(CatalogApp, AProgress);
+        Pending.Delete(Index);
+        SavePendingUpdates(Pending);
+        Log(Format('Queued update for "%s" applied. Data\%s was untouched.', [CatalogApp.Id, CatalogApp.Id]));
       except
         on E: Exception do
-        begin
-          Log(Format('Unable to verify pending updates against catalog: %s', [E.Message]));
-          Exit;
-        end;
+          Log(Format('Queued update for "%s" failed and stays queued: %s',
+            [CatalogApp.Id, E.Message]));
       end;
-
-      // Iterate downwards: applied or dropped entries are removed from the same list.
-      for var Index := Pending.Count - 1 downto 0 do
-      begin
-        var Def := Pending[Index];
-
-        CatalogApp := Catalog.FindById(Def.Id);
-        if CatalogApp = nil then
-        begin
-          Log(Format('Pending update for "%s" is not in the signed catalog; discarding.', [Def.Id]));
-          Pending.Delete(Index);
-          SavePendingUpdates(Pending);
-          Continue;
-        end;
-
-        InstalledManifestPath := TPath.Combine(FAppsDir,
-          SanitizeFileComponent(CatalogApp.Id) + '\app.json');
-        if TFile.Exists(InstalledManifestPath) then
-        begin
-          Installed := nil;
-          try
-            try
-              Installed := TPortappixManifest.LoadFromFile(InstalledManifestPath);
-              var IsNoNewer := False;
-              if (Installed.Version <> '') and (CatalogApp.Version <> '') then
-              begin
-                var CatVer, InstVer: TPortappixSemVer;
-                if TPortappixSemVer.TryParse(CatalogApp.Version, CatVer) and
-                   TPortappixSemVer.TryParse(Installed.Version, InstVer) then
-                  IsNoNewer := TPortappixSemVer.Compare(CatVer, InstVer) <= 0
-                else
-                  IsNoNewer := SameText(CatalogApp.Version, Installed.Version);
-              end;
-              if IsNoNewer then
-              begin
-                Log(Format('Pending update for "%s" skipped: catalog version %s is no newer than installed version %s.',
-                  [CatalogApp.Id, CatalogApp.Version, Installed.Version]));
-                Pending.Delete(Index);
-                SavePendingUpdates(Pending);
-                Continue;
-              end;
-            except
-              on E: Exception do
-                Log(Format('Could not read installed manifest for "%s": %s', [CatalogApp.Id, E.Message]));
-            end;
-          finally
-            Installed.Free;
-          end;
-        end;
-
-        if IsAppRunning(FRootPath, CatalogApp.Id) then
-        begin
-          Log(Format('"%s" is still running; keeping its queued update to %s.',
-            [CatalogApp.Id, CatalogApp.Version]));
-          Continue;
-        end;
-
-        try
-          Log(Format('Applying the queued update for "%s" to %s using catalog URL %s and hash %s.',
-            [CatalogApp.Id, CatalogApp.Version, CatalogApp.Url, CatalogApp.Sha256]));
-          InstallApp(CatalogApp, AProgress);
-          Pending.Delete(Index);
-          SavePendingUpdates(Pending);
-          Log(Format('Queued update for "%s" applied. Data\%s was untouched.', [CatalogApp.Id, CatalogApp.Id]));
-        except
-          on E: Exception do
-            Log(Format('Queued update for "%s" failed and stays queued: %s',
-              [CatalogApp.Id, E.Message]));
-        end;
-      end;
-    finally
-      Catalog.Free;
     end;
   finally
     Pending.Free;

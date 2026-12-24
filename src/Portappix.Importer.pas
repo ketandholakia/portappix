@@ -8,7 +8,8 @@ uses
   System.Classes,
   System.IOUtils,
   System.JSON,
-  Portappix.Common;
+  Portappix.Common,
+  Portappix.Junction;
 
 type
   EPortappixImporterError = class(Exception);
@@ -401,7 +402,7 @@ var
   begin
     try
       if TDirectory.Exists(TempDir) then
-        TDirectory.Delete(TempDir, True);
+        SafeDeleteTree(TempDir);
     except
       on E: Exception do
         Log('Unable to remove partial import directory: ' + E.Message);

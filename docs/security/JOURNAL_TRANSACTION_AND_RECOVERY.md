@@ -88,6 +88,28 @@ status alone — it inspects the real host (reparse point? target match?
 backup file present? key exists?) and reconciles accordingly. A missing
 completion record is never interpreted as "did not happen".
 
+### 3.1 Saving the app's registry data (`portableExport`)
+
+`registry.reg` is written from the live host keys, so the export is only valid
+while those keys hold the app's values. The journal records which case applies
+in the optional top-level field `portableExport`:
+
+| Value | Meaning | Cleanup and recovery |
+| --- | --- | --- |
+| `notNeeded` | The app has not been launched. | Restore without exporting. |
+| `pending` | The app was launched (persisted in the same write as `running`). | Export first; restore host keys only after it succeeds. |
+| `done` | The export is saved (persisted before any host key is restored). | Never export again; the keys may already hold the host's values. |
+
+- **Failed export:** junctions and renamed directories are still restored, but
+  no registry operation is reconciled. The transaction stays open, and every
+  later recovery pass retries the export. A manual-intervention result does not
+  move the transaction to `recoveryRequired` until the export is saved.
+- **Failure before the launch:** the runner runs the same cleanup at once, so
+  the host is not left modified until the next recovery pass.
+- **Journals without the field** (written by an earlier build): export only in
+  `running` or `cleaning`, and only while no registry operation is `restored`.
+- An unrecognized value rejects the journal.
+
 ## 4. Durable write strategy
 
 `TPortappixJournalStore.Persist` (and `Portappix.Common.WriteTextFileDurable`):
@@ -148,7 +170,8 @@ journal lock:
    - `recoveryRequired` → report manual intervention; leave untouched.
    - otherwise → if the app is running (per-app mutex or process scan),
      skip; else reconcile.
-4. **Reconciliation** (`TPortappixTransactionReconciler`) walks operations in
+4. **Export** the app's registry data if it is still due (§3.1).
+   **Reconciliation** (`TPortappixTransactionReconciler`) then walks operations in
    reverse order, skipping `restored`/`absent`, and for each `pending`/
    `failed`/`done` op verifies reality and restores the recorded original
    state:

@@ -57,7 +57,7 @@ Engine units (`Portappix.*`) have no VCL/Forms dependency. UI logic lives in `Ma
     "LOCALAPPDATA": "{data}\\LocalAppData",
     "TEMP": "{data}\\Temp",
     "TMP": "{data}\\Temp",
-    "PATH": "{app}\\App;%PATH%"
+    "PATH": "{app}\\App"
   },
   "junctions": {
     "%PROGRAMDATA%\\Notepad++": "{data}\\ProgramData"
@@ -101,14 +101,19 @@ Validated by `Portappix.Policy` before any host change, and mirrored in the cata
 
 - **Registry** — only `HKCU\Software\<vendor>\<app...>` with at least two levels below
   `HKCU\Software`. HKLM/HKCR/HKU/HKCC, `HKCU\Software` itself, and deny-listed vendors
-  (`Microsoft`, `Classes`, `Policies`, `Windows`, `Windows NT`, `CurrentVersion`) are rejected.
+  (`Microsoft`, `Classes`, `Policies`, `Windows`, `Windows NT`, `CurrentVersion`,
+  `Wow6432Node`) are rejected. Key names must not contain `"` or control characters (keys
+  are passed to `reg.exe` on a command line).
 - **Junctions** — host paths must be inside `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, or
   `%USERPROFILE%\.<name>`. Profile roots, `Documents`, `Desktop`, `Downloads`, `OneDrive`,
   `Windows`, `System32`, `Program Files` and `%PROGRAMDATA%\Microsoft` are rejected. Manifest
   tokens and `..` traversal in host paths are rejected. Targets must stay inside `{data}`.
 - **Environment** — only an allow-list is overridable (`APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`,
-  `PATH`, `PATHEXT`, `HOME`, `PROGRAMDATA`, `PUBLIC`, `XDG_*`, `USERNAME`, ...). Path-like
-  variables must reference `{app}` or `{data}`.
+  `PATH`, `PATHEXT`, `HOME`, `PROGRAMDATA`, `PUBLIC`, `XDG_*`, `USERNAME`, ...). Every `PATH`
+  entry must be rooted at `{app}` or `{data}` (`%PATH%` passthrough is refused). `PATHEXT`
+  entries must be plain extensions such as `.exe`, optionally with `%PATHEXT%`.
+- **Consent** — the first-run prompt lists the program and its arguments as well as every
+  registry key, junction and environment override.
 
 Policy violations abort `Run` before junctions or registry keys are touched.
 
@@ -143,10 +148,14 @@ marked done afterwards, so a crash at any point is recoverable.
    each hijacked key from its backup, remove created junctions (only when
    the live target matches the record), restore `<HostPath>_host_backup`,
    and complete the transaction (`completed`, transaction directory removed).
+   If the export fails, the host registry keys are **not** cleared or restored:
+   junctions and directories are restored, and the transaction is kept so the
+   next recovery can retry the export.
 
-A pre-launch failure or a crash runs the same reconciliation from the last
-durable state; anything it cannot resolve safely becomes
-`recoveryRequired` and blocks new runs until resolved.
+A pre-launch failure runs the same cleanup at once (without an export, since
+the app never ran). After a crash, recovery reconciles from the last durable
+state; anything it cannot resolve safely becomes `recoveryRequired` and blocks
+new runs until resolved.
 `ERROR_ELEVATION_REQUIRED` (740) raises `EPortappixElevationRequired` with
 a clear message.
 

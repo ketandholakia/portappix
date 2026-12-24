@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "crashmidrun",
+  "name": "Fake Crash Mid Run",
+  "publisher": "Portappix Tests",
+  "version": "1.0.0",
+  "category": "Tests",
+  "exe": "crashmidrun.exe",
+  "env": {
+    "APPDATA": "{data}\\AppData"
+  },
+  "junctions": {
+    "%LOCALAPPDATA%\\FakeApps\\CrashMidRun": "{data}\\LocalAppData"
+  },
+  "registry": [
+    "HKCU\\Software\\PortappixTest\\CrashMidRun"
+  ]
+}
